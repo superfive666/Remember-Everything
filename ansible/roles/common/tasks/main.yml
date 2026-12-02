@@ -1,0 +1,49 @@
+---
+- name: Check the operating system is supported
+  ansible.builtin.assert:
+    that: ansible_facts['os_family'] in ['Debian', 'RedHat']
+    fail_msg: "Unsupported OS family {{ ansible_facts['os_family'] }} (supported: Debian/Ubuntu, RHEL/Rocky/Alma/CentOS Stream)"
+    quiet: true
+
+- name: Validate configuration
+  ansible.builtin.assert:
+    that:
+      - tls_mode in ['letsencrypt', 'custom', 'selfsigned', 'none']
+      - db_mode in ['internal', 'external']
+      - public_host | length > 0
+      - llm_provider | length > 0
+      - tls_mode != 'letsencrypt' or (domain | length > 0)
+      - tls_mode != 'letsencrypt' or (http_port | int == 80 and https_port | int == 443)
+      - tls_mode != 'custom' or (tls_cert_file | length > 0 and tls_key_file | length > 0)
+      - db_mode != 'internal' or (db_password | length > 0)
+      - db_mode != 'external' or (db_external_url | length > 0)
+      - not (auth_enabled | bool) or (api_key | length > 0 and ui_access_key | length > 0)
+      - install_dir is match('^/.+')
+    fail_msg: "Invalid configuration — run install.sh to (re)generate config.yml, or compare with config.example.yml"
+    quiet: true
+
+- name: Install base packages
+  ansible.builtin.package:
+    name:
+      - ca-certificates
+      - curl
+      - gzip
+    state: present
+
+- name: Create installation directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ install_dir }}", mode: "0750" }
+    - { path: "{{ install_dir }}/caddy", mode: "0755" }
+    - { path: "{{ install_dir }}/certs", mode: "0700" }
+    - { path: "{{ install_dir }}/bin", mode: "0750" }
+    - { path: "{{ install_dir }}/data", mode: "0750" }
+    - { path: "{{ install_dir }}/data/caddy", mode: "0750" }
+    - { path: "{{ install_dir }}/backups", mode: "0700" }
+  loop_control:
+    label: "{{ item.path }}"

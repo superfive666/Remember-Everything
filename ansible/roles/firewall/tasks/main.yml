@@ -1,0 +1,47 @@
+---
+# Only open ports on a firewall that is already active. This role never
+# enables a firewall by itself: doing so remotely can cut off SSH access.
+- name: Compute the ports to open
+  ansible.builtin.set_fact:
+    firewall_ports: "{{ [http_port | int] + ([https_port | int] if tls_enabled | bool else []) }}"
+
+- name: Check whether ufw is active
+  ansible.builtin.command: ufw status
+  register: firewall_ufw_status
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Allow ports through ufw
+  ansible.builtin.command: "ufw allow {{ item }}/tcp"
+  register: firewall_ufw_allow
+  changed_when: "'Skipping' not in firewall_ufw_allow.stdout"
+  loop: "{{ firewall_ports }}"
+  when:
+    - ansible_facts['os_family'] == 'Debian'
+    - firewall_ufw_status.rc == 0
+    - "'Status: active' in firewall_ufw_status.stdout"
+
+- name: Check whether firewalld is running
+  ansible.builtin.command: firewall-cmd --state
+  register: firewall_firewalld_state
+  changed_when: false
+  failed_when: false
+  when: ansible_facts['os_family'] == 'RedHat'
+
+- name: Allow ports through firewalld
+  ansible.builtin.command: "firewall-cmd --permanent --add-port={{ item }}/tcp"
+  register: firewall_firewalld_add
+  changed_when: "'ALREADY_ENABLED' not in firewall_firewalld_add.stderr"
+  loop: "{{ firewall_ports }}"
+  when:
+    - ansible_facts['os_family'] == 'RedHat'
+    - firewall_firewalld_state.rc == 0
+
+- name: Reload firewalld
+  ansible.builtin.command: firewall-cmd --reload
+  changed_when: true
+  when:
+    - ansible_facts['os_family'] == 'RedHat'
+    - firewall_firewalld_state.rc == 0
+    - firewall_firewalld_add is changed

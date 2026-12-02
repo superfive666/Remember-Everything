@@ -1,0 +1,64 @@
+# Managed by Ansible (Remember-Everything installer) — changes are overwritten
+# on the next install.sh run. Put extra HINDSIGHT_* settings in extra.env.
+name: hindsight
+
+services:
+{% if db_mode == 'internal' %}
+  db:
+    image: {{ postgres_image }}
+    restart: unless-stopped
+    env_file:
+      - db.env
+    volumes:
+      - {{ install_dir }}/data/postgres:/var/lib/postgresql:Z
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - hindsight
+
+{% endif %}
+  hindsight:
+    image: {{ hindsight_image }}:{{ hindsight_version }}
+    restart: unless-stopped
+    stop_grace_period: 75s
+    env_file:
+      - hindsight.env
+      - extra.env
+    ports:
+      - "127.0.0.1:{{ app_api_port }}:8888"
+      - "127.0.0.1:{{ app_ui_port }}:9999"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+{% if db_mode == 'internal' %}
+    depends_on:
+      db:
+        condition: service_healthy
+{% endif %}
+    networks:
+      - hindsight
+
+  caddy:
+    image: {{ caddy_image }}
+    restart: unless-stopped
+    ports:
+      - "{{ http_port }}:{{ http_port }}"
+{% if tls_enabled | bool %}
+      - "{{ https_port }}:{{ https_port }}"
+{% endif %}
+    volumes:
+      - {{ install_dir }}/caddy:/etc/caddy:ro,Z
+      - {{ install_dir }}/data/caddy:/data:Z
+{% if tls_mode == 'custom' %}
+      - {{ install_dir }}/certs:/certs:ro,Z
+{% endif %}
+    depends_on:
+      - hindsight
+    networks:
+      - hindsight
+
+networks:
+  hindsight:
+    driver: bridge

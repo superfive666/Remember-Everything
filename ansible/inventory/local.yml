@@ -1,0 +1,6 @@
+---
+# The installer always configures the machine it runs on.
+all:
+  hosts:
+    localhost:
+      ansible_connection: local

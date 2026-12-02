@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -x install.sh uninstall.sh scripts/lib/*.sh
+      - name: Install ansible-lint
+        run: pipx install ansible-lint
+      - name: ansible-lint
+        run: ansible-lint ansible/site.yml
+      - name: Syntax check
+        run: |
+          cd ansible
+          ansible-playbook site.yml --syntax-check

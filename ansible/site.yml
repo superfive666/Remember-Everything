@@ -1,0 +1,17 @@
+---
+- name: Deploy Hindsight all-in-one (Hindsight + PostgreSQL + Caddy)
+  hosts: all
+  become: true
+  gather_facts: true
+  roles:
+    - role: common
+      tags: [common]
+    - role: docker
+      tags: [docker]
+    - role: firewall
+      tags: [firewall]
+      when: manage_firewall | bool
+    - role: stack
+      tags: [stack]
+    - role: backup
+      tags: [backup]

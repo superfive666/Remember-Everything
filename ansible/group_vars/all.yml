@@ -1,0 +1,62 @@
+---
+# Defaults for every setting. install.sh overrides them with config.yml
+# (passed as extra vars), so normally nothing here needs editing.
+
+# --- access ---------------------------------------------------------------
+domain: ""
+server_address: ""
+tls_mode: none            # letsencrypt | custom | selfsigned | none
+acme_email: ""
+tls_cert_file: ""
+tls_key_file: ""
+http_port: 80
+https_port: 443
+
+# --- authentication -------------------------------------------------------
+auth_enabled: true
+api_key: ""
+ui_access_key: ""
+
+# --- LLM ------------------------------------------------------------------
+llm_provider: openai
+llm_model: ""
+llm_api_key: ""
+llm_base_url: ""
+
+# --- database -------------------------------------------------------------
+db_mode: internal         # internal | external
+db_name: hindsight_db
+db_user: hindsight_user
+db_password: ""
+db_external_url: ""
+
+# --- deployment -----------------------------------------------------------
+install_dir: /opt/hindsight
+hindsight_version: latest
+app_api_port: 8888        # bound to 127.0.0.1 only
+app_ui_port: 9999         # bound to 127.0.0.1 only
+backup_enabled: true
+backup_time: "03:30"
+backup_retention_days: 7
+manage_firewall: true
+
+# --- advanced (not asked by the wizard) -----------------------------------
+hindsight_image: images.hindsight.ai/hindsight
+postgres_image: pgvector/pgvector:pg18
+caddy_image: caddy:2
+pull_images: true
+# Seconds to wait for the API to report healthy after (re)start.
+health_timeout: 900
+# Requests matching these paths go to the API (port 8888); everything else
+# goes to the web UI (port 9999). /metrics is deliberately not exposed.
+api_paths:
+  - /v1/*
+  - /mcp
+  - /mcp/*
+  - /health
+  - /health/*
+  - /version
+
+# --- derived --------------------------------------------------------------
+public_host: "{{ domain if domain else server_address }}"
+tls_enabled: "{{ tls_mode != 'none' }}"

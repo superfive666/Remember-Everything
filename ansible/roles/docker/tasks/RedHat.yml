@@ -1,0 +1,25 @@
+---
+# Docker publishes separate repositories for RHEL proper, Fedora, and the
+# CentOS-compatible rebuilds (Rocky, AlmaLinux, CentOS Stream, Oracle Linux).
+- name: Select the Docker repository flavour
+  ansible.builtin.set_fact:
+    docker_repo_flavour: >-
+      {{ {'RedHat': 'rhel', 'Fedora': 'fedora'}.get(ansible_facts['distribution'], 'centos') }}
+
+- name: Add the Docker yum repository
+  ansible.builtin.get_url:
+    url: "https://download.docker.com/linux/{{ docker_repo_flavour }}/docker-ce.repo"
+    dest: /etc/yum.repos.d/docker-ce.repo
+    mode: "0644"
+
+# allowerasing replaces the distribution's podman-docker / runc / buildah
+# packages, which conflict with containerd.io on RHEL 8 and 9.
+- name: Install Docker Engine and the Compose plugin
+  ansible.builtin.dnf:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
+    state: present
+    allowerasing: true

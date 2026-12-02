@@ -1,0 +1,50 @@
+# Hindsight 一体机部署配置样例（用于无人值守安装）
+#
+#   cp config.example.yml config.yml   # 按需修改
+#   sudo ./install.sh -y
+#
+# 留空的密钥（api_key / ui_access_key / db_password）会在首次安装时自动生成并写回本文件。
+# 注意：install.sh 会把本文件重写为标准格式，注释不会保留。
+
+# ---- 访问地址与 TLS -------------------------------------------------------
+domain: ""                 # 域名，如 memory.example.com；没有就留空
+server_address: ""         # 没有域名时用于访问的本机 IP；留空自动探测
+tls_mode: "none"           # letsencrypt | custom | selfsigned | none
+                           #   letsencrypt 自动申请/续期证书，需要 domain，且 80/443 公网可达
+                           #   custom      使用 tls_cert_file / tls_key_file
+                           #   selfsigned  自签证书
+                           #   none        仅 HTTP
+acme_email: ""             # Let's Encrypt 到期提醒邮箱（可选）
+tls_cert_file: ""          # tls_mode=custom 时：证书 PEM 路径（含完整链）
+tls_key_file: ""           # tls_mode=custom 时：私钥 PEM 路径
+http_port: 80
+https_port: 443
+
+# ---- 访问鉴权 -------------------------------------------------------------
+auth_enabled: true         # false = 任何人都能访问，仅限可信内网
+api_key: ""                # 调用 API 用：Authorization: Bearer <api_key>
+ui_access_key: ""          # 登录管理界面用
+
+# ---- 大模型 ---------------------------------------------------------------
+llm_provider: "openai"     # openai / anthropic / gemini / groq / deepseek / ollama ...
+                           # 完整列表：https://hindsight.ai/oss/developer/models
+llm_model: ""              # 留空使用该服务商的默认模型
+llm_api_key: "sk-xxx"
+llm_base_url: ""           # OpenAI 兼容接口或 Ollama 时填写，如 http://host.docker.internal:11434/v1
+
+# ---- 数据库 ---------------------------------------------------------------
+db_mode: "internal"        # internal = 本机部署 PostgreSQL+pgvector；external = 使用已有数据库
+db_name: "hindsight_db"
+db_user: "hindsight_user"
+db_password: ""            # 仅首次初始化数据库时生效
+db_external_url: ""        # db_mode=external 时：postgresql://user:pass@host:5432/db
+
+# ---- 部署 -----------------------------------------------------------------
+install_dir: "/opt/hindsight"
+hindsight_version: "latest"   # 生产环境建议写具体版本号
+app_api_port: 8888            # 仅监听 127.0.0.1，供本机调试
+app_ui_port: 9999             # 仅监听 127.0.0.1
+backup_enabled: true          # 每日 pg_dump（仅内置数据库）
+backup_time: "03:30"
+backup_retention_days: 7
+manage_firewall: true         # ufw / firewalld 已启用时自动放行 http_port / https_port

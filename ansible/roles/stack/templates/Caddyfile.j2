@@ -1,0 +1,37 @@
+# Managed by Ansible (Remember-Everything installer).
+{
+	admin off
+	http_port {{ http_port }}
+	https_port {{ https_port }}
+{% if tls_mode == 'none' %}
+	auto_https off
+{% else %}
+	# Clients connecting by IP send no SNI; serve them this site's certificate.
+	default_sni {{ public_host }}
+{% endif %}
+{% if tls_mode == 'letsencrypt' and acme_email %}
+	email {{ acme_email }}
+{% endif %}
+}
+
+{% if tls_mode == 'none' %}
+:{{ http_port }} {
+{% else %}
+{{ public_host }} {
+{% endif %}
+{% if tls_mode == 'selfsigned' %}
+	tls internal
+{% elif tls_mode == 'custom' %}
+	tls /certs/tls.crt /certs/tls.key
+{% endif %}
+
+	@api path {{ api_paths | join(' ') }}
+	handle @api {
+		reverse_proxy hindsight:8888 {
+			flush_interval -1
+		}
+	}
+	handle {
+		reverse_proxy hindsight:9999
+	}
+}
