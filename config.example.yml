@@ -80,7 +80,7 @@ llm_base_url: ""
 # [必填] internal = 在本机部署 PostgreSQL；external = 使用已有数据库
 db_mode: "internal"
 # [可选] PostgreSQL 大版本（内置数据库）。装好后不要随意更改
-pg_version: 17
+pg_version: 19
 # [可选] 库名与用户名
 db_name: "hindsight_db"
 db_user: "hindsight_user"

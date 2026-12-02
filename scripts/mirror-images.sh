@@ -7,7 +7,7 @@
 #   scripts/mirror-images.sh save hindsight-images.tar.gz        [选项]
 #
 #   --version V      Hindsight 版本（默认 latest；离线包和 k8s 建议写具体版本号）
-#   --pg-version N   PostgreSQL 大版本（默认 17）
+#   --pg-version N   PostgreSQL 大版本（默认 19）
 #   --k8s            同时包含 Helm chart 用到的 hindsight-api / hindsight-control-plane 镜像
 #   --source PREFIX  上游镜像前缀（默认 images.hindsight.ai）
 #
@@ -23,7 +23,7 @@ action=${1:-}; target=${2:-}
 [[ $action == push || $action == save ]] && [[ -n $target ]] || { sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 shift 2
 
-version=latest; pg_version=17; k8s=false; source_prefix=images.hindsight.ai
+version=latest; pg_version=19; k8s=false; source_prefix=images.hindsight.ai
 while (( $# )); do
   case $1 in
     --version) version=$2; shift 2 ;;

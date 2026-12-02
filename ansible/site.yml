@@ -7,6 +7,10 @@
   vars_files:
     - "{{ playbook_dir }}/../config.example.yml"
   environment: "{{ proxy_env }}"
+  # A fresh VM may still be running unattended upgrades; wait for the lock.
+  module_defaults:
+    ansible.builtin.apt:
+      lock_timeout: 600
   roles:
     - role: common
       tags: [common]

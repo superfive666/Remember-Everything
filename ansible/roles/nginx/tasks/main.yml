@@ -115,6 +115,14 @@
     path: /proc/net/if_inet6
   register: nginx_ipv6
 
+# The stock Debian/Ubuntu placeholder site listens on [::]:80, which stops
+# nginx from starting at all on a machine with IPv6 disabled.
+- name: Disable the stock placeholder site when IPv6 is unavailable
+  ansible.builtin.file:
+    path: /etc/nginx/sites-enabled/default
+    state: absent
+  when: not nginx_ipv6.stat.exists and ansible_facts['os_family'] == 'Debian'
+
 # ---- site ------------------------------------------------------------------------
 - name: Write the nginx site
   ansible.builtin.template:

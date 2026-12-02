@@ -49,15 +49,16 @@
     state: "{{ 'present' if http_proxy else 'absent' }}"
   when: ansible_facts['os_family'] == 'RedHat'
 
+# curl and gpg may already be provided by the "-minimal" variants on RHEL 9+,
+# which conflict with the full packages, so only missing commands are installed.
+- name: Look for curl and gpg
+  ansible.builtin.shell: "command -v curl >/dev/null 2>&1 || echo curl; command -v gpg >/dev/null 2>&1 || echo {{ 'gnupg' if ansible_facts['os_family'] == 'Debian' else 'gnupg2' }}"
+  register: common_missing
+  changed_when: false
+
 - name: Install base packages
   ansible.builtin.package:
-    name:
-      - ca-certificates
-      - curl
-      - gzip
-      - tar
-      - openssl
-      - "{{ 'gnupg' if ansible_facts['os_family'] == 'Debian' else 'gnupg2' }}"
+    name: "{{ ['ca-certificates', 'gzip', 'tar', 'openssl'] + common_missing.stdout_lines }}"
     state: present
 
 - name: Create installation directories

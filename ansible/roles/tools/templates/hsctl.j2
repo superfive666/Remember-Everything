@@ -26,18 +26,28 @@ usage() {
 
   status                      查看各服务状态
   logs [服务]                 查看日志（Ctrl+C 退出）
+
+ 备份
   backup [--no-upload]        立即备份数据库（按配置加密、上传 S3、清理过期备份）
+  export [-o 文件]            一键打包快照（数据库 + 配置），用一次性口令 AES-256 加密；
+                              用于迁移或离线保存。别名：snapshot
   list                        列出本地与 S3 上的备份
-  restore <来源> [--yes]      从备份恢复，覆盖当前全部数据。来源可以是：
-                                本地 .sql.gz / .sql.gz.gpg / 迁移包 .tar.gpg
-                                s3://<对象键>  或  s3://latest（最新一份）
-  export [-o 文件]            一键打包（数据库 + 配置），用一次性口令 AES-256 加密，用于迁移
+
+ 校验 / 解密 / 恢复
+  verify  <来源>              解密并检查快照是否完整可用，不改动任何数据
+  decrypt <来源> [-o 路径]    把加密的快照解密成明文文件（查看内容或手工恢复）
+  restore <来源> [--yes]      解密并恢复，覆盖当前全部数据
+
+  <来源> 可以是：本地 .sql.gz / .sql.gz.gpg / 迁移包 .tar.gpg，
+                 s3://<对象键>，或 s3://latest（最新一份）
+
+ 其他
   ensure-extensions           确保数据库已启用 vector 与 age 扩展
   wait-healthy                等待 API 健康检查通过
 
 口令可以交互输入，也可以通过环境变量 HS_PASSPHRASE 传入。
-在新机器上恢复迁移包：sudo ./install.sh --restore-from <迁移包>
-手工解密：gpg -d <文件> > 输出
+在新机器上恢复快照：sudo ./install.sh --restore-from <迁移包>
+不依赖本工具的手工解密：gpg -d <文件> > 输出
 EOF
 }
 
@@ -115,7 +125,7 @@ db_dump() { db_sh 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no
 
 cmd_ensure_extensions() {
   need_db
-  db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS vector"' >/dev/null
+  db_sh 'PGOPTIONS="-c client_min_messages=warning" psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS vector"' >/dev/null
   if db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS age"' >/dev/null 2>&1; then
     echo "extensions: vector, age"
   else
@@ -194,7 +204,7 @@ cmd_export() {
   cat >"$tmp/MANIFEST" <<EOF
 format: hindsight-export-1
 created: $(date -u +%Y-%m-%dT%H:%M:%SZ)
-host: $(hostname)
+host: $(uname -n)
 deploy_mode: ${MODE}
 EOF
   info "正在加密打包（AES-256）..."
@@ -207,9 +217,100 @@ EOF
   echo "在新机器上: sudo ./install.sh --restore-from $(basename "$out")    （需要同一口令）"
 }
 
+# prepare_dump SRC : fetch (S3) and decrypt a backup or migration bundle.
+# Sets DUMP_FILE to a plain .sql.gz, SNAP_DIR to the unpacked bundle (or ''),
+# and SNAP_FILE to the snapshot file that was read.
+prepare_dump() {
+  local src=$1 pass='' tmp
+  mkdir -p "$BACKUP_DIR"
+  tmp=$(mktemp -d "$BACKUP_DIR/.work.XXXXXX")
+  CLEANUP_DIR=$tmp
+  SNAP_DIR=''
+
+  if [[ $src == s3://* ]]; then
+    [[ $S3_ENABLED == true ]] || die "未配置 S3（backup_s3_enabled）"
+    local key=${src#s3://}
+    [[ $key == latest ]] && key=$(s3 latest)
+    info "正在从 S3 下载 ${key} ..."
+    SNAP_FILE="$tmp/$(basename "$key")"
+    s3 get "$key" "$SNAP_FILE"
+  else
+    [[ -r $src ]] || die "找不到备份文件：${src}"
+    SNAP_FILE=$(readlink -f "$src")
+  fi
+
+  case $SNAP_FILE in
+    *.tar.gpg)
+      ask_passphrase pass once
+      info "正在解密迁移包 ..."
+      mkdir "$tmp/bundle"
+      decrypt "$pass" <"$SNAP_FILE" 2>/dev/null | tar -C "$tmp/bundle" -xf - 2>/dev/null \
+        || die "解密失败：口令错误或文件损坏"
+      [[ -f $tmp/bundle/db.sql.gz ]] || die "迁移包内容不完整：缺少 db.sql.gz"
+      SNAP_DIR="$tmp/bundle"
+      DUMP_FILE="$tmp/bundle/db.sql.gz" ;;
+    *.sql.gz.gpg)
+      ask_passphrase pass once
+      info "正在解密备份 ..."
+      decrypt "$pass" <"$SNAP_FILE" >"$tmp/db.sql.gz" 2>/dev/null || die "解密失败：口令错误或文件损坏"
+      DUMP_FILE="$tmp/db.sql.gz" ;;
+    *.sql.gz)
+      DUMP_FILE=$SNAP_FILE ;;
+    *) die "无法识别的备份格式：${SNAP_FILE}（支持 .sql.gz / .sql.gz.gpg / .tar.gpg）" ;;
+  esac
+  gzip -t "$DUMP_FILE" 2>/dev/null || die "备份文件损坏：数据库转储无法解压"
+}
+
+# Check a snapshot end to end without touching the running system.
+cmd_verify() {
+  [[ -n ${1:-} ]] || die "用法: hsctl verify <备份文件或 s3://...>"
+  prepare_dump "$1"
+  echo "文件:        ${SNAP_FILE}"
+  echo "sha256:      $(sha256sum "$SNAP_FILE" | cut -d' ' -f1)"
+  if [[ -n $SNAP_DIR ]]; then
+    echo "类型:        迁移包（已用口令解密）"
+    echo "包内文件:    $(cd "$SNAP_DIR" && ls | tr '\n' ' ')"
+    sed 's/^/  /' "$SNAP_DIR/MANIFEST" 2>/dev/null || true
+  else
+    echo "类型:        数据库备份$([[ $SNAP_FILE == *.gpg ]] && echo '（已用口令解密）')"
+  fi
+  echo "数据库转储:  $(gunzip -c "$DUMP_FILE" | wc -c) 字节，$(gunzip -c "$DUMP_FILE" | grep -c '^CREATE TABLE' || true) 张表"
+  gunzip -c "$DUMP_FILE" | grep -q 'PostgreSQL database dump complete' \
+    || die "数据库转储不完整（缺少结束标记），该备份不可用于恢复"
+  echo "结果:        完整，可用于恢复（hsctl restore ${1}）"
+}
+
+# Decrypt a snapshot to plain files, for inspection or manual recovery.
+cmd_decrypt() {
+  local src='' out=''
+  while (( $# )); do
+    case $1 in
+      -o|--output) out=${2:-}; shift 2 ;;
+      *) src=$1; shift ;;
+    esac
+  done
+  [[ -n $src ]] || die "用法: hsctl decrypt <备份文件> [-o 输出路径]"
+  [[ $src == *.gpg || $src == s3://* ]] || die "该文件没有加密，无需解密"
+  prepare_dump "$src"
+  local base
+  base=$(basename "$SNAP_FILE"); base=${base%.gpg}
+  if [[ -n $SNAP_DIR ]]; then
+    [[ -n $out ]] || out="$PWD/${base%.tar}"
+    mkdir -p "$out"; chmod 700 "$out"
+    cp -p "$SNAP_DIR"/* "$out"/
+    echo "已解密到目录: ${out}"
+    echo "  $(cd "$out" && ls | tr '\n' ' ')"
+    echo "  db.sql.gz 是数据库转储，config.yml 是原机器的安装配置（含密钥，请妥善保管）"
+  else
+    [[ -n $out ]] || out="$PWD/${base}"
+    ( umask 077; cp "$DUMP_FILE" "$out" )
+    echo "已解密到: ${out}"
+  fi
+}
+
 cmd_restore() {
   need_db
-  local src='' yes=false pass='' tmp file
+  local src='' yes=false
   while (( $# )); do
     case $1 in
       --yes|-y) yes=true; shift ;;
@@ -217,36 +318,7 @@ cmd_restore() {
     esac
   done
   [[ -n $src ]] || die "请指定备份来源（hsctl list 可查看）"
-  tmp=$(mktemp -d "$BACKUP_DIR/.restore.XXXXXX")
-  CLEANUP_DIR=$tmp
-
-  if [[ $src == s3://* ]]; then
-    [[ $S3_ENABLED == true ]] || die "未配置 S3（backup_s3_enabled）"
-    local key=${src#s3://}
-    [[ $key == latest ]] && key=$(s3 latest)
-    info "正在从 S3 下载 ${key} ..."
-    file="$tmp/$(basename "$key")"
-    s3 get "$key" "$file"
-  else
-    [[ -r $src ]] || die "找不到备份文件：${src}"
-    file=$(readlink -f "$src")
-  fi
-
-  case $file in
-    *.tar.gpg)
-      ask_passphrase pass once
-      info "正在解密迁移包 ..."
-      decrypt "$pass" <"$file" | tar -C "$tmp" -xf - db.sql.gz || die "解密失败：口令错误或文件损坏"
-      file="$tmp/db.sql.gz" ;;
-    *.sql.gz.gpg)
-      ask_passphrase pass once
-      info "正在解密备份 ..."
-      decrypt "$pass" <"$file" >"$tmp/db.sql.gz" || die "解密失败：口令错误或文件损坏"
-      file="$tmp/db.sql.gz" ;;
-    *.sql.gz) ;;
-    *) die "无法识别的备份格式：${file}（支持 .sql.gz / .sql.gz.gpg / .tar.gpg）" ;;
-  esac
-  gzip -t "$file" || die "备份文件损坏：${file}"
+  prepare_dump "$src"
 
   if [[ $yes == false ]]; then
     [[ -t 0 ]] || die "非交互运行请加 --yes"
@@ -258,7 +330,7 @@ cmd_restore() {
   app_stop
   info "重建数据库并导入 ..."
   db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\""'
-  gunzip -c "$file" | db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
+  gunzip -c "$DUMP_FILE" | db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
   cmd_ensure_extensions >/dev/null || true
   info "启动应用 ..."
   app_start
@@ -273,7 +345,9 @@ case $cmd in
   backup)            cmd_backup "$@" ;;
   list)              cmd_list ;;
   restore)           cmd_restore "$@" ;;
-  export)            cmd_export "$@" ;;
+  export|snapshot)   cmd_export "$@" ;;
+  verify)            cmd_verify "$@" ;;
+  decrypt)           cmd_decrypt "$@" ;;
   ensure-extensions) cmd_ensure_extensions ;;
   wait-healthy)      cmd_wait_healthy ;;
   ''|-h|--help|help) usage ;;

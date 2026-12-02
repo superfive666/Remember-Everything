@@ -1,7 +1,7 @@
 # PostgreSQL with the pgvector (vector search) and Apache AGE (graph) extensions.
 # Both come from the PostgreSQL project's own apt repository (PGDG), which the
 # official postgres image already has configured.
-ARG PG_VERSION=17
+ARG PG_VERSION=19
 FROM postgres:${PG_VERSION}-bookworm
 
 RUN apt-get update \

@@ -35,6 +35,7 @@ sudo ./install.sh
 | 项目 | 要求 |
 |---|---|
 | 系统 | Ubuntu 22.04 / 24.04，RHEL 系 8 / 9（x86_64 或 aarch64），有 systemd |
+| 预装软件 | 不需要。只要有 bash 和系统自带的包管理器，Python、Ansible、curl、gpg 等都由 `install.sh` 自动安装 |
 | 内存 | 建议 4 GB 以上（Hindsight 在本机运行向量与重排模型） |
 | 磁盘 | 系统盘 20 GB 以上；建议另挂一块数据盘放数据库与备份 |
 | 网络 | 能直接或通过代理访问软件源、镜像仓库和大模型接口；或使用私有仓库 / 离线镜像包 |
@@ -46,8 +47,8 @@ sudo ./install.sh
 
 | `deploy_mode` | 说明 | PostgreSQL | Hindsight |
 |---|---|---|---|
-| `compose`（推荐） | Docker Compose | 容器，本地构建带 pgvector + AGE 的镜像 | 官方镜像 |
-| `native` | 裸机，systemd 管理 | PGDG 软件源的 PostgreSQL、pgvector、AGE 软件包 | `pip` 装 API，Node.js 跑界面 |
+| `compose`（推荐） | Docker Compose | 容器：基于官方 `postgres:19` 镜像，用仓库里的 Dockerfile 加上 pgvector + AGE | Hindsight 官方镜像 |
+| `native` | 单机裸装，systemd 管理；自动识别 Ubuntu/Debian 系（apt）或 RedHat 系（dnf/yum） | 直接安装 PostgreSQL 官方软件源的 PostgreSQL 19、pgvector、AGE 软件包 | `pip` 装 API，Node.js 跑界面 |
 | `k8s` | 本机单节点 K3s + 官方 Helm chart | chart 内置的 StatefulSet | chart 的 api / control-plane |
 
 三种方式下，对外入口都是本机 nginx，运维命令都是 `hsctl`。
@@ -107,10 +108,35 @@ scripts/mirror-images.sh save hindsight-images.tar.gz        --version 1.3.0    
 
 ```bash
 hsctl backup                 # 立即备份（按配置加密、上传 S3、清理过期备份）
+hsctl export -o 快照名       # 一键打包快照：数据库 + 配置，用一次性口令 AES-256 加密
 hsctl list                   # 列出本地与 S3 上的备份
-hsctl restore <来源>         # 恢复：本地文件、s3://<对象键> 或 s3://latest
-hsctl export -o 迁移包       # 一键打包数据库 + 配置，用一次性口令 AES-256 加密
+hsctl verify  <来源>         # 解密并检查快照是否完整可用，不改动任何数据
+hsctl decrypt <来源> -o 路径 # 把加密快照解密成明文文件
+hsctl restore <来源>         # 解密并恢复，覆盖当前全部数据
 ```
+
+`<来源>` 可以是本地文件（`.sql.gz`、`.sql.gz.gpg`、`.tar.gpg`）、`s3://<对象键>` 或 `s3://latest`。口令交互输入，或用环境变量 `HS_PASSPHRASE` 传入。
+
+### 快照的备份、解密与恢复流程
+
+```bash
+# 1. 打包。提示输入两次口令，得到 snap.tar.gpg（内含 db.sql.gz、config.yml、extra.env、MANIFEST）
+sudo hsctl export -o snap
+
+# 2. 校验。确认口令正确、文件完整、数据库转储可用
+sudo hsctl verify snap.tar.gpg
+
+# 3a. 在本机恢复
+sudo hsctl restore snap.tar.gpg
+
+# 3b. 或者只解密出明文查看 / 手工处理
+sudo hsctl decrypt snap.tar.gpg -o snap-plain
+
+# 3c. 不依赖本工具，直接用 gpg 解密
+gpg -d snap.tar.gpg | tar -xf -
+```
+
+恢复时依次执行：解密 → 校验转储完整 → 停止 Hindsight → 重建数据库并导入 → 启用插件 → 启动并等待健康检查通过。口令错误或文件损坏会在第一步中止，不会动现有数据。
 
 | 功能 | 配置 |
 |---|---|
@@ -184,7 +210,7 @@ SDK 与完整 API 见 [Hindsight 文档](https://hindsight.ai/oss/developer/inst
 ## 注意事项
 
 - **数据库密码**只在首次初始化时生效，之后改 `db_password` 不会修改数据库里的密码。
-- **PostgreSQL 大版本**（`pg_version`，默认 17）装好后不要直接改；跨大版本升级请先 `hsctl backup`，换新数据目录部署后再 `hsctl restore`。
+- **PostgreSQL 大版本**（`pg_version`，默认 19）装好后不要直接改；跨大版本升级请先 `hsctl backup`，换新数据目录部署后再 `hsctl restore`。
 - **AGE 图插件**来自 PGDG 软件源的软件包。如果某个发行版或 PostgreSQL 版本没有该软件包，安装器会给出警告并继续，此时只有 pgvector 可用。
 - **防火墙**：只在 ufw / firewalld 已启用时放行端口，不会主动启用防火墙。云厂商安全组需要你自己放行。
 - **已有 nginx / Docker** 的机器不会被重装；安装器只新增一个 nginx 站点文件。RHEL 系上若装有 podman-docker，会被 Docker CE 替换。

@@ -91,6 +91,7 @@ EOF
   exit 0
 fi
 
+(( BASH_VERSINFO[0] >= 4 )) || die "需要 bash 4 及以上版本"
 detect_os
 preflight_system
 
@@ -105,7 +106,11 @@ if [[ -n $RESTORE_FROM && $RESTORE_FROM != s3://* ]]; then
   fi
   # A migration bundle carries the config of the machine it came from.
   if [[ $RESTORE_FROM == *.tar.gpg && ! -f $CONFIG_FILE ]]; then
-    have gpg || die "解密迁移包需要 gpg，请先安装（apt install gnupg / dnf install gnupg2）"
+    if ! have gpg; then
+      info "安装 gpg（解密迁移包需要）..."
+      if [[ $OS_FAMILY == debian ]]; then _pkg _apt update || true; _pkg _apt install -y --no-install-recommends gnupg || die "安装 gnupg 失败"
+      else _pkg _dnf install -y gnupg2 || die "安装 gnupg2 失败"; fi
+    fi
     info "从迁移包中取出原机器的配置作为默认值 ..."
     ( umask 077
       gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 -d "$RESTORE_FROM" 3<<<"$RESTORE_PASSPHRASE" \
@@ -122,6 +127,10 @@ if [[ -f $CONFIG_FILE ]]; then
   _CFG_EXISTING=1
 elif [[ $ASSUME_YES == true ]]; then
   die "无人值守模式需要配置文件：请先执行 sudo ./install.sh --init-config 并填写，或用 --config 指定"
+fi
+
+if [[ $ASSUME_YES == false && ! -t 0 && -z ${HS_WIZARD_STDIN:-} ]] && ! { : </dev/tty; } 2>/dev/null; then
+  die "当前没有可交互的终端。请先执行 --init-config 生成并填写 config.yml，再用 -y 无人值守部署"
 fi
 
 if [[ $ASSUME_YES == false ]]; then
@@ -148,6 +157,8 @@ if [[ $CONFIG_ONLY == true ]]; then
   exit 0
 fi
 
+[[ -d /opt/hindsight-installer/venv/bin ]] && export PATH="/opt/hindsight-installer/venv/bin:$PATH"
+
 # The proxy must be in effect before anything is downloaded.
 if [[ -n $CFG_http_proxy ]]; then
   export http_proxy=$CFG_http_proxy HTTP_PROXY=$CFG_http_proxy
@@ -156,6 +167,8 @@ if [[ -n $CFG_http_proxy ]]; then
   info "已启用出站代理：${CFG_http_proxy}"
 fi
 
+[[ -n $CFG_pip_index_url ]] && export PIP_INDEX_URL=$CFG_pip_index_url
+bootstrap_packages
 preflight_config
 
 # ---- deploy --------------------------------------------------------------
@@ -164,7 +177,7 @@ ensure_ansible
 
 title "开始部署（首次需要下载数 GB 的镜像或软件包，请耐心等待）"
 export ANSIBLE_CONFIG="$ROOT_DIR/ansible/ansible.cfg"
-ANSIBLE_ARGS=(-e "@${CONFIG_FILE}" -e "config_file_path=${CONFIG_FILE}" -e "repo_dir=${ROOT_DIR}")
+ANSIBLE_ARGS=(-e "@${CONFIG_FILE}" -e "config_file_path=${CONFIG_FILE}" -e "ansible_python_interpreter=$(system_python)")
 if [[ -n $RESTORE_FROM ]]; then ANSIBLE_ARGS+=(-e "restore_from=${RESTORE_FROM}"); fi
 if [[ -n $RESTORE_PASSPHRASE ]]; then export HS_PASSPHRASE=$RESTORE_PASSPHRASE; fi
 cd "$ROOT_DIR/ansible"
