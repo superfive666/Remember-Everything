@@ -22,6 +22,12 @@ jobs:
         run: |
           cd ansible
           ansible-playbook site.yml --syntax-check
+      - name: Compose file check
+        run: |
+          cd docker
+          cp .env.example .env
+          sed -i 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci/' .env
+          docker compose config -q
       - name: Config template round-trip
         run: |
           sudo ./install.sh --init-config -c /tmp/config.yml

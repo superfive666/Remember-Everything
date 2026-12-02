@@ -39,7 +39,7 @@ apps=(hindsight)
 [[ $k8s == true ]] && apps+=(hindsight-api hindsight-control-plane)
 
 echo "==> 构建 PostgreSQL 镜像（pgvector + AGE）: hindsight-postgres:${pg_version}"
-docker build --build-arg "PG_VERSION=${pg_version}" -t "hindsight-postgres:${pg_version}" "$ROOT_DIR/images/postgres"
+docker build --build-arg "PG_VERSION=${pg_version}" -t "hindsight-postgres:${pg_version}" "$ROOT_DIR/docker/postgres"
 
 for app in "${apps[@]}"; do
   echo "==> 拉取 ${source_prefix}/${app}:${version}"

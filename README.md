@@ -20,13 +20,14 @@ cd Remember-Everything
 sudo ./install.sh
 ```
 
-配置有三种给法，任选其一：
+配置有几种给法，任选其一：
 
 | 方式 | 命令 | 适合 |
 |---|---|---|
 | 问答 | `sudo ./install.sh` | 首次安装。只问关键项，其余取默认值 |
 | 配置文件 | `sudo ./install.sh --init-config`，编辑 `config.yml`，再 `sudo ./install.sh -y` | 批量部署、需要调高级参数 |
 | 两者结合 | 先问答，再编辑 `config.yml`，重新执行 | 大多数情况 |
+| 命令行参数 | `sudo ./install.sh -y --set 键=值 …` | 脚本、AI 助手等自动化场景，见下文 |
 
 `config.yml` 是**唯一的配置文件**，列出全部可配置参数，每项标有 `[必填]`、`[按需]` 或 `[可选]`。字段说明见 [config.example.yml](config.example.yml)。它含密钥，权限为 600，已加入 `.gitignore`。
 
@@ -41,6 +42,89 @@ sudo ./install.sh
 | 网络 | 能直接或通过代理访问软件源、镜像仓库和大模型接口；或使用私有仓库 / 离线镜像包 |
 | 权限 | root 或 sudo |
 
+## 给 AI 助手 / 自动化工具的部署指南
+
+这一节是写给代替用户执行部署的 AI 助手或脚本的，按顺序执行即可。所有步骤都不需要交互。
+
+### 第 1 步：向用户确认这些信息
+
+| 要问的问题 | 对应配置项 | 说明 |
+|---|---|---|
+| 用哪种方式部署？ | `deploy_mode` | `compose`（默认推荐）、`native`、`k8s` |
+| 用哪家大模型？API Key 是什么？ | `llm_provider`、`llm_api_key` | **必填**。自建或兼容接口再问 `llm_base_url`、`llm_model` |
+| 有没有域名？界面和 API 是否分开？ | `domain_ui`、`domain_api` | 没有域名都留空，自动用本机 IP |
+| 要不要 HTTPS？ | `tls_mode` | 有域名且公网可达用 `letsencrypt`；否则 `none` 或 `selfsigned` |
+| 要不要 API Key 鉴权？ | `auth_enabled` | 默认 `true`，密钥自动生成 |
+| 有没有独立数据盘？ | `data_disk_device`、`data_mount_point` | 没有就留空。先用 `lsblk` 确认设备名 |
+| 访问外网要不要代理？ | `http_proxy` | 不需要就留空 |
+| 镜像从哪里来？ | `image_registry` 或 `images_archive` | 默认用官方公共仓库 |
+| 要不要备份到 S3？ | `backup_s3_enabled` 及 `backup_s3_*` | 默认只做本地每日备份 |
+
+用户没提到的项一律用默认值，不要猜。全部配置项及其默认值、必填标记见 [config.example.yml](config.example.yml)。
+
+### 第 2 步：执行部署
+
+在目标机器上，以 root 或 sudo 执行。只需要 bash、git 和系统包管理器，其余依赖由脚本自己安装。
+
+```bash
+git clone https://github.com/superfive666/Remember-Everything.git
+cd Remember-Everything
+sudo ./install.sh -y \
+  --set deploy_mode=compose \
+  --set llm_provider=openai \
+  --set llm_api_key=sk-xxxx \
+  --set domain_ui=ui.example.com \
+  --set domain_api=api.example.com \
+  --set tls_mode=letsencrypt
+```
+
+- 每个 `--set 键=值` 设置一个配置项并写入 `config.yml`；没有 `config.yml` 时会自动创建。
+- 也可以先 `sudo ./install.sh --init-config` 生成 `config.yml`，编辑后执行 `sudo ./install.sh -y`。
+- 首次部署要下载数 GB 内容，可能耗时 10 到 30 分钟，执行时不要设置过短的超时。
+- 脚本可以重复执行。失败后修正原因再执行同一条命令即可，不需要先清理。
+
+### 第 3 步：判断是否成功
+
+| 检查 | 期望结果 |
+|---|---|
+| `install.sh` 的退出码 | `0`，且输出末尾有“部署完成” |
+| `sudo hsctl status` | 数据库与 Hindsight 都在运行 |
+| `curl -s http://127.0.0.1:8888/health`（`k8s` 方式改用下一行） | 返回 JSON，HTTP 200（开启鉴权时返回 401 也说明服务已启动） |
+| `curl -sk <API 地址>/health` | 同上，说明 nginx 和证书也正常 |
+
+部署完成后要告诉用户的内容都在输出末尾：管理界面地址、API 地址、API Key、界面访问密钥。之后也可以从 `config.yml` 的 `api_key`、`ui_access_key` 读取。
+
+### 第 4 步：失败时怎么办
+
+| 现象 | 原因与处理 |
+|---|---|
+| “基础软件包安装失败”或下载超时 | 机器访问不了软件源。问用户代理地址，加 `--set http_proxy=http://主机:端口` 重新执行 |
+| “端口已被占用” | 用 `ss -ltnp` 查占用者，告诉用户；或用 `--set http_port=…` 等换端口 |
+| “Let's Encrypt could not issue a certificate” | 域名没解析到本机或 80/443 不通。服务本身已在运行，让用户修好解析或安全组后重新执行 |
+| 数据盘报 “neither blank nor a single ext4/xfs filesystem” | 盘上有其他内容。**不要自行擦盘**，把情况告诉用户，由用户决定 |
+| “API 在 … 秒内没有通过健康检查” | 用 `sudo hsctl logs` 看日志，最常见的是大模型 Key 或地址不对、模型文件下载不下来 |
+| 拉取镜像失败 | 配置 `http_proxy`、`docker_registry_mirrors`，或改用 `image_registry` / `images_archive` |
+
+### 必须遵守的限制
+
+- 不要执行 `wipefs`、`mkfs`、`parted`、`uninstall.sh --purge` 这类会删除数据的操作，除非用户明确要求。
+- 不要修改已部署环境的 `pg_version`、`db_password`、`db_name`、`db_user`，这些只在首次初始化时生效。
+- 不要手工编辑 `<install_dir>` 下的 `docker-compose.yml`、`hindsight.env` 和 `/etc/nginx/conf.d/hindsight.conf`，它们会在下次执行时被覆盖。要改配置就改 `config.yml` 后重新执行；要追加 Hindsight 环境变量就写到 `<install_dir>/extra.env`。
+- `config.yml` 含密钥，不要把它的内容贴到日志、聊天记录或提交到版本库。
+
+### 各种方式的验证状态
+
+选择部署方式时请参考，未实测的方式第一次使用时更可能遇到问题：
+
+| 场景 | 状态 |
+|---|---|
+| `compose` 方式，Ubuntu 22.04 / 24.04，从空白系统开始 | 已实测（数据库用 PostgreSQL 19 + pgvector） |
+| nginx 双域名、自签证书、数据盘、备份、S3、快照加密与恢复 | 已实测 |
+| 带 AGE 的 PostgreSQL 镜像构建、Let's Encrypt 签发 | 未实测 |
+| `native` 方式、`k8s` 方式 | 未实测，仅通过语法与模板校验 |
+| RedHat 系（RHEL / Rocky / Alma） | 未实测 |
+| 真实 Hindsight 镜像的启动与鉴权 | 未实测，测试中用占位服务代替 |
+
 ## 三种部署方式
 
 在问答第一步或 `deploy_mode` 里选择：
@@ -54,6 +138,24 @@ sudo ./install.sh
 三种方式下，对外入口都是本机 nginx，运维命令都是 `hsctl`。
 
 `k8s` 方式要想带 AGE 图插件，需要一个可拉取的自定义 PostgreSQL 镜像：先用 `scripts/mirror-images.sh` 推到你的仓库并填写 `image_registry`，否则数据库使用只带 pgvector 的公共镜像。
+
+### 只用 Docker Compose，不经过安装器
+
+仓库里的 [docker/](docker/) 目录可以单独使用，适合只想把数据库和 Hindsight 跑起来、自己处理反向代理和证书的情况：
+
+```bash
+cd docker
+cp .env.example .env          # 至少填 HINDSIGHT_API_LLM_API_KEY 和 POSTGRES_PASSWORD
+docker compose up -d --build  # 首次会用 postgres/Dockerfile 构建带 pgvector + AGE 的数据库镜像
+```
+
+| 文件 | 作用 |
+|---|---|
+| `docker/docker-compose.yml` | 数据库与 Hindsight 两个服务 |
+| `docker/.env.example` | 全部可调参数及说明 |
+| `docker/postgres/Dockerfile` | 在官方 `postgres` 镜像上加装 pgvector 与 Apache AGE |
+
+API 在 `127.0.0.1:8888`，界面在 `127.0.0.1:9999`。这种用法不包含 nginx、证书、数据盘、代理配置和 `hsctl` 备份；需要这些就用 `install.sh` 的 `compose` 方式，它会生成一份等价的 compose 文件到 `<install_dir>`。
 
 ## 域名与证书
 
@@ -226,7 +328,8 @@ uninstall.sh              卸载
 config.example.yml        全部参数、默认值与说明（config.yml 由它生成）
 scripts/lib/              入口脚本的函数库（系统识别、预检、问答向导）
 scripts/mirror-images.sh  把镜像推到私有仓库 / 打离线包
-images/postgres/          带 pgvector + AGE 的 PostgreSQL 镜像
+docker/                   可单独使用的 docker-compose.yml、.env.example
+docker/postgres/          带 pgvector + AGE 的 PostgreSQL 镜像（Dockerfile）
 ansible/site.yml          主 playbook
 ansible/group_vars/       由配置推导出的变量
 ansible/roles/common      校验配置、apt / yum 代理、基础包

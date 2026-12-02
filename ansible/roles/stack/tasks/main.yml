@@ -36,7 +36,7 @@
 
 - name: Copy the PostgreSQL image build files
   ansible.builtin.copy:
-    src: "{{ playbook_dir }}/../images/postgres/"
+    src: "{{ playbook_dir }}/../docker/postgres/"
     dest: "{{ install_dir }}/postgres-image/"
     mode: "0644"
   when: db_internal | bool and postgres_build_local | bool

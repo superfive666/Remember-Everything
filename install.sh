@@ -23,6 +23,7 @@ ASSUME_YES=false
 CONFIG_ONLY=false
 INIT_CONFIG=false
 RESTORE_FROM=''
+SETS=()
 EXTRA_ANSIBLE_ARGS=()
 
 usage() {
@@ -31,6 +32,8 @@ usage() {
 
   -c, --config FILE      使用指定的配置文件（默认：${ROOT_DIR}/config.yml）
       --init-config      生成包含全部参数（标明必填/可选）的配置文件后退出，供手工编辑
+      --set 键=值        设置一个配置项并写入配置文件，可重复使用。适合脚本和自动化工具，
+                         例如 --set deploy_mode=compose --set llm_api_key=sk-xxx
   -y, --yes              无人值守：不提问，直接按配置文件部署
       --config-only      只运行问答并生成配置文件，不部署
       --restore-from SRC 部署完成后从备份恢复。SRC 可以是本地备份文件、
@@ -50,6 +53,7 @@ while (( $# )); do
   case $1 in
     -c|--config) [[ $# -ge 2 ]] || die "--config 需要一个文件路径"; CONFIG_FILE=$2; shift 2 ;;
     --init-config) INIT_CONFIG=true; shift ;;
+    --set) [[ $# -ge 2 && $2 == *=* ]] || die "--set 的格式是 --set 键=值"; SETS+=("$2"); shift 2 ;;
     -y|--yes) ASSUME_YES=true; shift ;;
     --config-only) CONFIG_ONLY=true; shift ;;
     --restore-from) [[ $# -ge 2 ]] || die "--restore-from 需要一个备份来源"; RESTORE_FROM=$2; shift 2 ;;
@@ -78,9 +82,20 @@ EOF
 
 cfg_init_defaults
 
+# Apply --set key=value pairs on top of whatever is loaded.
+apply_sets() {
+  local kv key
+  for kv in "${SETS[@]}"; do
+    key=${kv%%=*}
+    [[ -n ${CFG_TYPE[$key]:-} ]] || die "--set：未知的配置项 ${key}（全部配置项见 config.example.yml）"
+    printf -v "CFG_${key}" '%s' "${kv#*=}"
+  done
+}
+
 # ---- --init-config ---------------------------------------------------------
 if [[ $INIT_CONFIG == true ]]; then
   [[ -f $CONFIG_FILE ]] && die "${CONFIG_FILE} 已存在。要重新生成请先移走它；要修改请直接编辑"
+  apply_sets
   cfg_save "$CONFIG_FILE"
   ok "已生成配置文件：${CONFIG_FILE}"
   cat <<EOF
@@ -125,9 +140,10 @@ if [[ -f $CONFIG_FILE ]]; then
   info "读取已有配置：${CONFIG_FILE}"
   cfg_load "$CONFIG_FILE"
   _CFG_EXISTING=1
-elif [[ $ASSUME_YES == true ]]; then
-  die "无人值守模式需要配置文件：请先执行 sudo ./install.sh --init-config 并填写，或用 --config 指定"
+elif [[ $ASSUME_YES == true && ${#SETS[@]} -eq 0 ]]; then
+  die "无人值守模式需要配置文件：请先执行 sudo ./install.sh --init-config 并填写，或用 --set 键=值 直接给出配置"
 fi
+apply_sets
 
 if [[ $ASSUME_YES == false && ! -t 0 && -z ${HS_WIZARD_STDIN:-} ]] && ! { : </dev/tty; } 2>/dev/null; then
   die "当前没有可交互的终端。请先执行 --init-config 生成并填写 config.yml，再用 -y 无人值守部署"

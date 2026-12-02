@@ -1,0 +1,65 @@
+# Hindsight + PostgreSQL (pgvector + Apache AGE) with plain Docker Compose.
+#
+# This file is for running the stack by hand, without the installer:
+#
+#   cd docker
+#   cp .env.example .env        # fill in at least HINDSIGHT_API_LLM_API_KEY and POSTGRES_PASSWORD
+#   docker compose up -d --build
+#
+# It starts the database and Hindsight only. nginx, TLS certificates, the data
+# disk, backups (hsctl) and proxy settings are what `sudo ./install.sh` adds on
+# top; its compose deployment generates an equivalent file from
+# ansible/roles/stack/templates/docker-compose.yml.j2.
+name: hindsight
+
+services:
+  db:
+    # Built from ./postgres/Dockerfile: the official postgres image plus the
+    # pgvector and Apache AGE packages. Set POSTGRES_IMAGE to pull a prebuilt
+    # image instead (then start with `docker compose up -d --no-build`).
+    image: ${POSTGRES_IMAGE:-hindsight-postgres:${PG_VERSION:-19}}
+    build:
+      context: ./postgres
+      args:
+        PG_VERSION: ${PG_VERSION:-19}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-hindsight_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-hindsight_db}
+    volumes:
+      # PostgreSQL 18+ images keep their data under /var/lib/postgresql.
+      - ${DATA_DIR:-./data}/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    networks:
+      - hindsight
+
+  hindsight:
+    image: ${HINDSIGHT_IMAGE:-images.hindsight.ai/hindsight}:${HINDSIGHT_VERSION:-latest}
+    restart: unless-stopped
+    stop_grace_period: 75s
+    # Every HINDSIGHT_* variable in .env is passed to the container.
+    env_file:
+      - .env
+    environment:
+      HINDSIGHT_API_DATABASE_URL: postgresql://${POSTGRES_USER:-hindsight_user}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-hindsight_db}
+    ports:
+      # API on 8888, web UI on 9999. Bound to this machine only by default;
+      # put a reverse proxy in front, or set BIND_ADDRESS=0.0.0.0 on a trusted network.
+      - "${BIND_ADDRESS:-127.0.0.1}:${API_PORT:-8888}:8888"
+      - "${BIND_ADDRESS:-127.0.0.1}:${UI_PORT:-9999}:9999"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - hindsight
+
+networks:
+  hindsight:
+    driver: bridge
