@@ -14,12 +14,67 @@
   ansible.builtin.include_tasks: RedHat.yml
   when: docker_compose_check.rc != 0 and ansible_facts['os_family'] == 'RedHat'
 
+- name: Build the Docker daemon settings
+  ansible.builtin.set_fact:
+    docker_daemon_config: >-
+      {{ ({'registry-mirrors': docker_registry_mirrors.split(',') | map('trim') | select | list}
+          if docker_registry_mirrors else {})
+         | combine({'data-root': docker_data_root} if docker_data_root else {}) }}
+
+# Only written when a mirror or data root is configured, so an existing
+# daemon.json is not replaced without reason.
+- name: Write the Docker daemon settings
+  ansible.builtin.template:
+    src: daemon.json.j2
+    dest: /etc/docker/daemon.json
+    mode: "0644"
+    backup: true
+  when: docker_daemon_config | length > 0
+  notify: Restart docker
+
+- name: Create the Docker systemd drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d
+    state: directory
+    mode: "0755"
+  when: http_proxy | length > 0
+
+- name: Configure the Docker daemon proxy
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/docker.service.d/hindsight-proxy.conf
+    mode: "0644"
+    content: |
+      [Service]
+      Environment="HTTP_PROXY={{ http_proxy }}"
+      Environment="HTTPS_PROXY={{ https_proxy_effective }}"
+      Environment="NO_PROXY={{ no_proxy_effective }}"
+  when: http_proxy | length > 0
+  notify: Restart docker
+
+- name: Remove the Docker daemon proxy
+  ansible.builtin.file:
+    path: /etc/systemd/system/docker.service.d/hindsight-proxy.conf
+    state: absent
+  when: http_proxy | length == 0
+  notify: Restart docker
+
 - name: Enable and start Docker
   ansible.builtin.service:
     name: docker
     state: started
     enabled: true
 
+- name: Apply Docker daemon changes
+  ansible.builtin.meta: flush_handlers
+
 - name: Verify Docker Compose is available
   ansible.builtin.command: docker compose version
   changed_when: false
+
+- name: Log in to the private registry
+  ansible.builtin.command:
+    cmd: "docker login --username {{ registry_username | quote }} --password-stdin {{ image_registry.split('/')[0] | quote }}"
+    stdin: "{{ registry_password }}"
+  changed_when: false
+  no_log: true
+  when: image_registry | length > 0 and registry_username | length > 0

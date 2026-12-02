@@ -1,0 +1,6 @@
+# Managed by Ansible (Remember-Everything installer).
+configs:
+  {{ image_registry.split('/')[0] | to_json }}:
+    auth:
+      username: {{ registry_username | to_json }}
+      password: {{ registry_password | to_json }}

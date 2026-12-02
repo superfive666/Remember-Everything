@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: ShellCheck
-        run: shellcheck -x install.sh uninstall.sh scripts/lib/*.sh
+        run: shellcheck -x install.sh uninstall.sh scripts/lib/*.sh scripts/mirror-images.sh
       - name: Install ansible-lint
         run: pipx install ansible-lint
       - name: ansible-lint
@@ -22,3 +22,7 @@ jobs:
         run: |
           cd ansible
           ansible-playbook site.yml --syntax-check
+      - name: Config template round-trip
+        run: |
+          sudo ./install.sh --init-config -c /tmp/config.yml
+          diff <(grep -v '^#' config.example.yml) <(sudo grep -v '^#' /tmp/config.yml)

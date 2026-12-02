@@ -1,0 +1,207 @@
+---
+- name: Install nginx
+  ansible.builtin.package:
+    name: nginx
+    state: present
+
+- name: Set certificate locations
+  ansible.builtin.set_fact:
+    nginx_cert_file: "{{ ('/etc/letsencrypt/live/' ~ acme_cert_name ~ '/fullchain.pem') if tls_mode == 'letsencrypt' else (nginx_cert_dir ~ '/fullchain.pem') }}"
+    nginx_key_file: "{{ ('/etc/letsencrypt/live/' ~ acme_cert_name ~ '/privkey.pem') if tls_mode == 'letsencrypt' else (nginx_cert_dir ~ '/privkey.pem') }}"
+    nginx_hosts: "{{ [host_ui] + ([host_api] if split_hosts | bool else []) }}"
+
+- name: Create nginx support directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ nginx_cert_dir }}", mode: "0700" }
+    - { path: "{{ acme_webroot }}", mode: "0755" }
+  loop_control:
+    label: "{{ item.path }}"
+
+# SELinux: nginx may only proxy to other ports, and listen on non-standard
+# ports, when the policy says so.
+- name: Allow nginx to connect to the application (SELinux)
+  ansible.builtin.command: setsebool -P httpd_can_network_connect on
+  changed_when: false
+  when: ansible_facts['selinux']['status'] | default('disabled') == 'enabled'
+
+- name: Install SELinux management tools
+  ansible.builtin.package:
+    name: policycoreutils-python-utils
+    state: present
+  when:
+    - ansible_facts['selinux']['status'] | default('disabled') == 'enabled'
+    - http_port | int not in [80, 443, 8080, 8443] or https_port | int not in [80, 443, 8080, 8443]
+
+- name: Allow nginx to listen on the configured ports (SELinux)
+  ansible.builtin.shell: "semanage port -a -t http_port_t -p tcp {{ item }} || semanage port -m -t http_port_t -p tcp {{ item }}"
+  changed_when: false
+  loop: "{{ [http_port | int, https_port | int] | reject('in', [80, 443, 8080, 8443]) | list }}"
+  when: ansible_facts['selinux']['status'] | default('disabled') == 'enabled'
+
+# ---- certificates: own certificate ------------------------------------------
+- name: Install the custom TLS certificate
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ nginx_cert_dir }}/{{ item.dest }}"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0600"
+  loop:
+    - { src: "{{ tls_cert_file }}", dest: fullchain.pem }
+    - { src: "{{ tls_key_file }}", dest: privkey.pem }
+  loop_control:
+    label: "{{ item.dest }}"
+  when: tls_mode == 'custom'
+  notify: Reload nginx
+
+# ---- certificates: self-signed -----------------------------------------------
+- name: Describe the self-signed certificate
+  ansible.builtin.set_fact:
+    nginx_san: "{% for h in nginx_hosts %}{{ 'IP:' if h is match('^[0-9.]+$') else 'DNS:' }}{{ h }}{{ '' if loop.last else ',' }}{% endfor %}"
+  when: tls_mode == 'selfsigned'
+
+- name: Read the names on the current self-signed certificate
+  ansible.builtin.slurp:
+    src: "{{ nginx_cert_dir }}/selfsigned.san"
+  register: nginx_san_current
+  failed_when: false
+  when: tls_mode == 'selfsigned'
+
+- name: Generate the self-signed certificate
+  ansible.builtin.shell:
+    cmd: >-
+      openssl req -x509 -newkey rsa:2048 -nodes -days 3650
+      -keyout {{ nginx_cert_dir }}/privkey.pem -out {{ nginx_cert_dir }}/fullchain.pem
+      -subj {{ ('/CN=' ~ host_ui) | quote }} -addext {{ ('subjectAltName=' ~ nginx_san) | quote }}
+      && chmod 600 {{ nginx_cert_dir }}/privkey.pem
+      && printf '%s' {{ nginx_san | quote }} > {{ nginx_cert_dir }}/selfsigned.san
+  changed_when: true
+  when:
+    - tls_mode == 'selfsigned'
+    - (nginx_san_current.content | default('') | b64decode) != nginx_san
+  notify: Reload nginx
+
+# ---- certificates: Let's Encrypt ------------------------------------------------
+- name: Enable EPEL (provides certbot on RHEL-family systems)
+  ansible.builtin.dnf:
+    name: "{{ 'epel-release' if ansible_facts['distribution'] != 'RedHat' else 'https://dl.fedoraproject.org/pub/epel/epel-release-latest-' ~ ansible_facts['distribution_major_version'] ~ '.noarch.rpm' }}"
+    state: present
+    disable_gpg_check: "{{ ansible_facts['distribution'] == 'RedHat' }}"
+  when: tls_mode == 'letsencrypt' and ansible_facts['os_family'] == 'RedHat'
+
+- name: Install certbot
+  ansible.builtin.package:
+    name: certbot
+    state: present
+  when: tls_mode == 'letsencrypt'
+
+- name: Check for an issued Let's Encrypt certificate
+  ansible.builtin.stat:
+    path: "{{ nginx_cert_file }}"
+  register: nginx_le_cert
+  when: tls_mode == 'letsencrypt'
+
+- name: Decide whether TLS can be switched on yet
+  ansible.builtin.set_fact:
+    nginx_tls_ready: "{{ tls_mode != 'letsencrypt' or nginx_le_cert.stat.exists }}"
+
+- name: Check whether the kernel has IPv6 enabled
+  ansible.builtin.stat:
+    path: /proc/net/if_inet6
+  register: nginx_ipv6
+
+# ---- site ------------------------------------------------------------------------
+- name: Write the nginx site
+  ansible.builtin.template:
+    src: hindsight.conf.j2
+    dest: /etc/nginx/conf.d/hindsight.conf
+    mode: "0644"
+  notify: Reload nginx
+
+- name: Validate the nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+
+- name: Enable and start nginx
+  ansible.builtin.service:
+    name: nginx
+    state: started
+    enabled: true
+
+- name: Apply the nginx configuration
+  ansible.builtin.meta: flush_handlers
+
+# certbot proves control of each domain over HTTP through the running nginx.
+# It is run on every install so that added or changed domains are picked up;
+# a still-valid certificate for the same names is left alone.
+- name: Obtain the Let's Encrypt certificate
+  ansible.builtin.command:
+    cmd: >-
+      certbot certonly --webroot -w {{ acme_webroot }} --cert-name {{ acme_cert_name }}
+      {% for h in nginx_hosts %}-d {{ h }} {% endfor %}
+      --non-interactive --agree-tos --keep-until-expiring --expand
+      {{ ('-m ' ~ (acme_email | quote)) if acme_email else '--register-unsafely-without-email' }}
+  register: nginx_certbot
+  changed_when: "'Successfully received certificate' in nginx_certbot.stdout"
+  failed_when: false
+  when: tls_mode == 'letsencrypt'
+
+- name: Explain a failed certificate request
+  ansible.builtin.fail:
+    msg: >-
+      Let's Encrypt could not issue a certificate for {{ nginx_hosts | join(', ') }}.
+      Hindsight itself is running and reachable over plain HTTP. Check that every domain
+      resolves to this server's public IP and that ports 80 and 443 are open (including any
+      cloud security group), then run install.sh again.
+      certbot said: {{ (nginx_certbot.stderr_lines | default([]))[-6:] | join(' | ') }}
+  when: tls_mode == 'letsencrypt' and nginx_certbot.rc != 0
+
+- name: Reload nginx whenever the certificate is renewed
+  ansible.builtin.copy:
+    dest: /etc/letsencrypt/renewal-hooks/deploy/hindsight-reload-nginx.sh
+    mode: "0755"
+    content: |
+      #!/bin/sh
+      systemctl reload nginx
+  when: tls_mode == 'letsencrypt'
+
+- name: Enable automatic certificate renewal
+  ansible.builtin.systemd:
+    name: "{{ 'certbot.timer' if ansible_facts['os_family'] == 'Debian' else 'certbot-renew.timer' }}"
+    state: started
+    enabled: true
+  when: tls_mode == 'letsencrypt' and has_systemd | bool
+
+- name: Switch the site to HTTPS now that the certificate exists
+  ansible.builtin.template:
+    src: hindsight.conf.j2
+    dest: /etc/nginx/conf.d/hindsight.conf
+    mode: "0644"
+  vars:
+    nginx_tls_ready: true
+  notify: Reload nginx
+  when: tls_mode == 'letsencrypt'
+
+- name: Validate the final nginx configuration
+  ansible.builtin.command: nginx -t
+  changed_when: false
+
+- name: Apply the final nginx configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Check the API through nginx
+  ansible.builtin.uri:
+    url: "{{ 'https' if tls_enabled | bool else 'http' }}://127.0.0.1:{{ https_port if tls_enabled | bool else http_port }}/health"
+    headers:
+      Host: "{{ host_api }}"
+    validate_certs: false
+    status_code: [200, 401, 403]
+  register: nginx_check
+  retries: 6
+  delay: 5
+  until: nginx_check.status in [200, 401, 403]

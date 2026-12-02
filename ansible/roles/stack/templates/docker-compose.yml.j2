@@ -3,14 +3,24 @@
 name: hindsight
 
 services:
-{% if db_mode == 'internal' %}
+{% if db_internal | bool %}
   db:
-    image: {{ postgres_image }}
+    image: {{ postgres_image_effective }}
+{% if postgres_build_local | bool %}
+    build:
+      context: {{ install_dir }}/postgres-image
+      args:
+        PG_VERSION: "{{ pg_version }}"
+{% for k, v in proxy_env.items() %}
+        {{ k }}: {{ v | to_json }}
+{% endfor %}
+{% endif %}
     restart: unless-stopped
     env_file:
       - db.env
     volumes:
-      - {{ install_dir }}/data/postgres:/var/lib/postgresql:Z
+      # PostgreSQL 18+ images keep their data one level higher.
+      - {{ data_root }}/postgres:{{ '/var/lib/postgresql' if pg_version | int >= 18 else '/var/lib/postgresql/data' }}:Z
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -21,7 +31,7 @@ services:
 
 {% endif %}
   hindsight:
-    image: {{ hindsight_image }}:{{ hindsight_version }}
+    image: {{ hindsight_image_effective }}:{{ hindsight_version }}
     restart: unless-stopped
     stop_grace_period: 75s
     env_file:
@@ -32,30 +42,11 @@ services:
       - "127.0.0.1:{{ app_ui_port }}:9999"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-{% if db_mode == 'internal' %}
+{% if db_internal | bool %}
     depends_on:
       db:
         condition: service_healthy
 {% endif %}
-    networks:
-      - hindsight
-
-  caddy:
-    image: {{ caddy_image }}
-    restart: unless-stopped
-    ports:
-      - "{{ http_port }}:{{ http_port }}"
-{% if tls_enabled | bool %}
-      - "{{ https_port }}:{{ https_port }}"
-{% endif %}
-    volumes:
-      - {{ install_dir }}/caddy:/etc/caddy:ro,Z
-      - {{ install_dir }}/data/caddy:/data:Z
-{% if tls_mode == 'custom' %}
-      - {{ install_dir }}/certs:/certs:ro,Z
-{% endif %}
-    depends_on:
-      - hindsight
     networks:
       - hindsight
 

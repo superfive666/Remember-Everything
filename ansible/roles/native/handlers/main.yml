@@ -1,0 +1,14 @@
+---
+- name: Restart postgresql
+  ansible.builtin.systemd:
+    name: "{{ native_pg_service }}"
+    state: restarted
+
+- name: Restart hindsight
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: restarted
+    daemon_reload: true
+  loop:
+    - hindsight-api
+    - hindsight-ui

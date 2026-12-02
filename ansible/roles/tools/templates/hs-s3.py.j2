@@ -1,0 +1,153 @@
+#!{{ ansible_facts['python']['executable'] }}
+"""Minimal S3 client for Hindsight backups (standard library only).
+
+usage: hs-s3 put FILE KEY | get KEY FILE | ls | rm KEY | prune DAYS | latest
+Settings come from the environment (see s3.env): S3_ENDPOINT, S3_REGION,
+S3_BUCKET, S3_PREFIX, S3_ACCESS_KEY, S3_SECRET_KEY, S3_PATH_STYLE.
+Keys are relative to S3_PREFIX. Uploads are single PUTs (max 5 GB).
+"""
+import datetime
+import hashlib
+import hmac
+import http.client
+import os
+import shutil
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+ENDPOINT = os.environ.get("S3_ENDPOINT", "").rstrip("/")
+REGION = os.environ.get("S3_REGION") or "us-east-1"
+BUCKET = os.environ["S3_BUCKET"]
+PREFIX = os.environ.get("S3_PREFIX", "").strip("/")
+ACCESS = os.environ["S3_ACCESS_KEY"]
+SECRET = os.environ["S3_SECRET_KEY"]
+PATH_STYLE = os.environ.get("S3_PATH_STYLE", "true").lower() == "true"
+
+if not ENDPOINT:
+    ENDPOINT = "https://s3.%s.amazonaws.com" % REGION
+_u = urllib.parse.urlsplit(ENDPOINT)
+if PATH_STYLE:
+    HOST, BASE = _u.netloc, "/" + BUCKET
+else:
+    HOST, BASE = BUCKET + "." + _u.netloc, ""
+
+
+def utcnow():
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+
+
+def full_key(key):
+    return (PREFIX + "/" + key) if PREFIX else key
+
+
+def sign(key, msg):
+    return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+
+def request(method, path, query=None, body=None, length=None):
+    """Signed request (SigV4, unsigned payload). Returns the open response."""
+    query = query or {}
+    now = utcnow()
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = now.strftime("%Y%m%d")
+    canon_path = urllib.parse.quote(path, safe="/-_.~")
+    canon_query = "&".join(
+        "%s=%s" % (urllib.parse.quote(k, safe="-_.~"), urllib.parse.quote(str(v), safe="-_.~"))
+        for k, v in sorted(query.items())
+    )
+    headers = {"host": HOST, "x-amz-content-sha256": "UNSIGNED-PAYLOAD", "x-amz-date": amz_date}
+    signed = ";".join(sorted(headers))
+    canon = "\n".join(
+        [method, canon_path, canon_query]
+        + ["%s:%s" % (k, headers[k]) for k in sorted(headers)]
+        + ["", signed, "UNSIGNED-PAYLOAD"]
+    )
+    scope = "%s/%s/s3/aws4_request" % (day, REGION)
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    k = sign(sign(sign(sign(("AWS4" + SECRET).encode(), day), REGION), "s3"), "aws4_request")
+    sig = hmac.new(k, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s" % (
+        ACCESS, scope, signed, sig)
+    if length is not None:
+        headers["Content-Length"] = str(length)
+
+    proxy = os.environ.get("https_proxy" if _u.scheme == "https" else "http_proxy", "")
+    no_proxy = [h.strip() for h in os.environ.get("no_proxy", "").split(",") if h.strip()]
+    host_only = HOST.split(":")[0]
+    if any(host_only == h or host_only.endswith(h if h.startswith(".") else "." + h) for h in no_proxy):
+        proxy = ""
+    cls = http.client.HTTPSConnection if _u.scheme == "https" else http.client.HTTPConnection
+    url = canon_path + ("?" + canon_query if canon_query else "")
+    if proxy and _u.scheme == "https":
+        p = urllib.parse.urlsplit(proxy)
+        conn = cls(p.hostname, p.port or 3128, timeout=600)
+        conn.set_tunnel(HOST)
+    elif proxy:
+        p = urllib.parse.urlsplit(proxy)
+        conn = cls(p.hostname, p.port or 3128, timeout=600)
+        url = "%s://%s%s" % (_u.scheme, HOST, url)
+    else:
+        conn = cls(HOST, timeout=600)
+    conn.request(method, url, body=body, headers=headers)
+    resp = conn.getresponse()
+    if resp.status >= 300:
+        detail = resp.read(2000).decode("utf-8", "replace")
+        sys.exit("S3 %s %s failed: HTTP %s %s\n%s" % (method, path, resp.status, resp.reason, detail))
+    return resp
+
+
+def listing():
+    """Yield (key relative to the prefix, last-modified datetime, size)."""
+    token = None
+    base = (PREFIX + "/") if PREFIX else ""
+    while True:
+        query = {"list-type": "2", "prefix": base}
+        if token:
+            query["continuation-token"] = token
+        root = ET.fromstring(request("GET", BASE + "/", query).read())
+        ns = root.tag[: root.tag.index("}") + 1] if root.tag.startswith("{") else ""
+        for item in root.findall(ns + "Contents"):
+            key = item.find(ns + "Key").text
+            stamp = item.find(ns + "LastModified").text[:19]
+            yield (key[len(base):], datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%S"),
+                   int(item.find(ns + "Size").text))
+        token = root.findtext(ns + "NextContinuationToken")
+        if not token:
+            return
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "put" and len(argv) == 4:
+        with open(argv[2], "rb") as fh:
+            request("PUT", "%s/%s" % (BASE, full_key(argv[3])), body=fh, length=os.path.getsize(argv[2])).read()
+    elif cmd == "get" and len(argv) == 4:
+        resp = request("GET", "%s/%s" % (BASE, full_key(argv[2])))
+        with open(argv[3], "wb") as fh:
+            shutil.copyfileobj(resp, fh, 1024 * 1024)
+    elif cmd == "ls":
+        for key, stamp, size in sorted(listing(), key=lambda r: r[1]):
+            print("%s  %12d  %s" % (stamp.strftime("%Y-%m-%d %H:%M:%S"), size, key))
+    elif cmd == "latest":
+        rows = [r for r in listing() if r[0].startswith("hindsight-")]
+        if not rows:
+            sys.exit("no backups found in the bucket")
+        print(max(rows, key=lambda r: r[1])[0])
+    elif cmd == "rm" and len(argv) == 3:
+        request("DELETE", "%s/%s" % (BASE, full_key(argv[2]))).read()
+    elif cmd == "prune" and len(argv) == 3:
+        limit = utcnow() - datetime.timedelta(days=int(argv[2]))
+        for key, stamp, _size in list(listing()):
+            if key.startswith("hindsight-") and stamp < limit:
+                request("DELETE", "%s/%s" % (BASE, full_key(key))).read()
+                print("deleted s3 object: " + key)
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv)
+    except (OSError, http.client.HTTPException, ET.ParseError) as exc:
+        sys.exit("S3 request to %s failed: %s" % (ENDPOINT, exc))

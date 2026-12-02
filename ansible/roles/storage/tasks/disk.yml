@@ -1,0 +1,135 @@
+---
+# Safety rules:
+#   * a completely blank disk is partitioned (GPT, one partition) and formatted;
+#   * a disk that already carries a filesystem is only mounted, never formatted;
+#   * anything else (foreign partition table, several partitions, LVM, swap ...)
+#     aborts the run. This file never wipes existing data.
+- name: Install disk tools
+  ansible.builtin.package:
+    name:
+      - parted
+      - "{{ 'xfsprogs' if data_disk_fstype == 'xfs' else 'e2fsprogs' }}"
+    state: present
+
+- name: Inspect the data disk
+  ansible.builtin.stat:
+    path: "{{ data_disk_device }}"
+    follow: true
+  register: storage_dev
+
+- name: Check the data disk is a block device
+  ansible.builtin.assert:
+    that: storage_dev.stat.exists and storage_dev.stat.isblk
+    fail_msg: "{{ data_disk_device }} is not a block device (see `lsblk`)"
+    quiet: true
+
+- name: List what is on the data disk
+  ansible.builtin.command: "lsblk -nrpo NAME,TYPE {{ data_disk_device | quote }}"
+  register: storage_lsblk
+  changed_when: false
+
+- name: Classify the data disk
+  ansible.builtin.set_fact:
+    storage_parts: "{{ storage_lsblk.stdout_lines | map('split') | selectattr('1', 'equalto', 'part') | map('first') | list }}"
+    storage_others: "{{ storage_lsblk.stdout_lines | map('split') | rejectattr('1', 'in', ['disk', 'loop', 'part']) | map('first') | list }}"
+    storage_part: "{{ data_disk_device ~ ('p1' if data_disk_device is match('.*[0-9]$') else '1') }}"
+
+# Probe the device itself rather than trusting cached udev data.
+- name: Probe for an existing filesystem
+  ansible.builtin.command: "blkid -p -o value -s TYPE {{ (storage_parts | first | default(data_disk_device)) | quote }}"
+  register: storage_probe_fs
+  changed_when: false
+  failed_when: storage_probe_fs.rc not in [0, 2]
+
+- name: Decide what to do with the data disk
+  ansible.builtin.set_fact:
+    # ready-part: one partition with a filesystem; ready-whole: filesystem on the bare disk
+    storage_state: >-
+      {%- set fs = storage_probe_fs.stdout | trim -%}
+      {%- if storage_others | length > 0 or storage_parts | length > 1 -%}foreign
+      {%- elif storage_parts | length == 1 -%}{{ 'ready-part' if fs in ['ext4', 'xfs'] else 'foreign' }}
+      {%- elif fs in ['ext4', 'xfs'] -%}ready-whole
+      {%- elif fs == '' -%}blank
+      {%- else -%}foreign
+      {%- endif -%}
+
+- name: Refuse to touch a disk that holds unknown content
+  ansible.builtin.fail:
+    msg: >-
+      {{ data_disk_device }} is neither blank nor a single ext4/xfs filesystem
+      ({{ storage_lsblk.stdout_lines | join('; ') }}; filesystem: {{ storage_probe_fs.stdout | trim | default('none', true) }}). The installer never erases data.
+      If the disk may be wiped, run `wipefs -a {{ data_disk_device }}` yourself and re-run,
+      or leave data_disk_device empty and point data_dir at an existing mount.
+  when: storage_state == 'foreign'
+
+- name: Double-check the blank disk carries no signatures
+  ansible.builtin.command: "wipefs -n {{ data_disk_device | quote }}"
+  register: storage_wipefs
+  changed_when: false
+  failed_when: storage_wipefs.rc != 0 or storage_wipefs.stdout | trim | length > 0
+  when: storage_state == 'blank'
+
+- name: Partition the blank data disk
+  ansible.builtin.command: "parted -s -a optimal {{ data_disk_device | quote }} mklabel gpt mkpart hindsight-data 0% 100%"
+  changed_when: true
+  when: storage_state == 'blank'
+
+- name: Wait for the new partition to appear
+  ansible.builtin.shell: "partprobe {{ data_disk_device | quote }}; udevadm settle; test -b {{ storage_part | quote }}"
+  register: storage_probe
+  changed_when: false
+  retries: 10
+  delay: 2
+  until: storage_probe.rc == 0
+  when: storage_state == 'blank'
+
+- name: Create the filesystem
+  ansible.builtin.command: "mkfs.{{ data_disk_fstype }} -L hindsight-data {{ storage_part | quote }}"
+  changed_when: true
+  when: storage_state == 'blank'
+
+- name: Select the filesystem device
+  ansible.builtin.set_fact:
+    storage_fs_dev: "{{ data_disk_device if storage_state == 'ready-whole' else (storage_parts | first | default(storage_part)) }}"
+
+- name: Read the filesystem UUID and type
+  ansible.builtin.command: "blkid -o export {{ storage_fs_dev | quote }}"
+  register: storage_blkid
+  changed_when: false
+  retries: 5
+  delay: 2
+  until: storage_blkid.rc == 0 and 'UUID=' in storage_blkid.stdout
+
+- name: Record the filesystem identity
+  ansible.builtin.set_fact:
+    storage_uuid: "{{ storage_blkid.stdout_lines | select('match', '^UUID=') | first | regex_replace('^UUID=', '') }}"
+    storage_fstype: "{{ storage_blkid.stdout_lines | select('match', '^TYPE=') | first | regex_replace('^TYPE=', '') }}"
+
+- name: Create the mount point
+  ansible.builtin.file:
+    path: "{{ data_mount_point }}"
+    state: directory
+    mode: "0755"
+
+- name: Add the data disk to /etc/fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^\S+\s+{{ data_mount_point | regex_escape }}\s'
+    line: "UUID={{ storage_uuid }} {{ data_mount_point }} {{ storage_fstype }} defaults,nofail 0 2"
+
+- name: Check whether the data disk is mounted
+  ansible.builtin.command: "findmnt -no SOURCE {{ data_mount_point | quote }}"
+  register: storage_mounted
+  changed_when: false
+  failed_when: false
+
+- name: Check nothing else is mounted on the mount point
+  ansible.builtin.assert:
+    that: storage_mounted.rc != 0 or (storage_mounted.stdout | trim) == storage_fs_dev
+    fail_msg: "{{ data_mount_point }} is already a mount of {{ storage_mounted.stdout | default('') | trim }}, not {{ storage_fs_dev }}"
+    quiet: true
+
+- name: Mount the data disk
+  ansible.builtin.command: "mount {{ data_mount_point | quote }}"
+  changed_when: true
+  when: storage_mounted.rc != 0

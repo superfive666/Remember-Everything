@@ -1,0 +1,17 @@
+---
+- name: Prepare the data disk
+  ansible.builtin.include_tasks: disk.yml
+  when: data_disk_device | length > 0
+
+- name: Create data directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ data_root }}", mode: "0755" }
+    - { path: "{{ backup_dir }}", mode: "0700" }
+  loop_control:
+    label: "{{ item.path }}"

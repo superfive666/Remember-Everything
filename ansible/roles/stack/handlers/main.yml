@@ -1,6 +1,0 @@
----
-- name: Restart caddy
-  ansible.builtin.command: docker compose restart caddy
-  args:
-    chdir: "{{ install_dir }}"
-  changed_when: true

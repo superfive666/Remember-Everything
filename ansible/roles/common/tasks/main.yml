@@ -8,19 +8,46 @@
 - name: Validate configuration
   ansible.builtin.assert:
     that:
+      - deploy_mode in ['compose', 'native', 'k8s']
       - tls_mode in ['letsencrypt', 'custom', 'selfsigned', 'none']
       - db_mode in ['internal', 'external']
-      - public_host | length > 0
+      - host_ui | length > 0
       - llm_provider | length > 0
-      - tls_mode != 'letsencrypt' or (domain | length > 0)
+      - tls_mode != 'letsencrypt' or (domain_ui | length > 0)
       - tls_mode != 'letsencrypt' or (http_port | int == 80 and https_port | int == 443)
       - tls_mode != 'custom' or (tls_cert_file | length > 0 and tls_key_file | length > 0)
       - db_mode != 'internal' or (db_password | length > 0)
       - db_mode != 'external' or (db_external_url | length > 0)
       - not (auth_enabled | bool) or (api_key | length > 0 and ui_access_key | length > 0)
+      - not (backup_s3_enabled | bool) or (backup_s3_bucket | length > 0 and backup_s3_access_key | length > 0)
       - install_dir is match('^/.+')
+      - data_root is match('^/.+')
     fail_msg: "Invalid configuration — run install.sh to (re)generate config.yml, or compare with config.example.yml"
     quiet: true
+
+- name: Configure the apt proxy
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/95hindsight-proxy
+    mode: "0644"
+    content: |
+      Acquire::http::Proxy "{{ http_proxy }}";
+      Acquire::https::Proxy "{{ https_proxy_effective }}";
+  when: ansible_facts['os_family'] == 'Debian' and http_proxy | length > 0
+
+- name: Remove the apt proxy
+  ansible.builtin.file:
+    path: /etc/apt/apt.conf.d/95hindsight-proxy
+    state: absent
+  when: ansible_facts['os_family'] == 'Debian' and http_proxy | length == 0
+
+- name: Configure the dnf/yum proxy
+  ansible.builtin.lineinfile:
+    path: "{{ '/etc/dnf/dnf.conf' if ansible_facts['pkg_mgr'] in ['dnf', 'dnf5'] else '/etc/yum.conf' }}"
+    regexp: '^proxy\s*='
+    line: "proxy={{ http_proxy }}"
+    insertafter: '^\[main\]'
+    state: "{{ 'present' if http_proxy else 'absent' }}"
+  when: ansible_facts['os_family'] == 'RedHat'
 
 - name: Install base packages
   ansible.builtin.package:
@@ -28,6 +55,9 @@
       - ca-certificates
       - curl
       - gzip
+      - tar
+      - openssl
+      - "{{ 'gnupg' if ansible_facts['os_family'] == 'Debian' else 'gnupg2' }}"
     state: present
 
 - name: Create installation directories
@@ -38,12 +68,17 @@
     group: root
     mode: "{{ item.mode }}"
   loop:
-    - { path: "{{ install_dir }}", mode: "0750" }
-    - { path: "{{ install_dir }}/caddy", mode: "0755" }
-    - { path: "{{ install_dir }}/certs", mode: "0700" }
+    - { path: "{{ install_dir }}", mode: "0755" }
     - { path: "{{ install_dir }}/bin", mode: "0750" }
-    - { path: "{{ install_dir }}/data", mode: "0750" }
-    - { path: "{{ install_dir }}/data/caddy", mode: "0750" }
-    - { path: "{{ install_dir }}/backups", mode: "0700" }
   loop_control:
     label: "{{ item.path }}"
+
+# Kept next to the deployment so that `hsctl export` can put it in the bundle.
+- name: Keep a copy of the installer configuration
+  ansible.builtin.copy:
+    src: "{{ config_file_path }}"
+    dest: "{{ install_dir }}/installer-config.yml"
+    remote_src: true
+    mode: "0600"
+  when: config_file_path is defined
+  no_log: true

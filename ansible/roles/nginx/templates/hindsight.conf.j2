@@ -1,0 +1,103 @@
+# Managed by Ansible (Remember-Everything installer) — do not edit; changes are
+# overwritten on the next install.sh run.
+{% set tls_live = tls_enabled | bool and nginx_tls_ready | bool %}
+{% set https_suffix = '' if https_port | int == 443 else ':' ~ https_port %}
+
+map $http_upgrade $hindsight_connection {
+    default upgrade;
+    ''      close;
+}
+
+upstream hindsight_api {
+    server {{ upstream_api }};
+    keepalive 16;
+}
+
+upstream hindsight_ui {
+    server {{ upstream_ui }};
+    keepalive 16;
+}
+{% macro proxy_to(upstream, streaming) %}
+        proxy_pass http://{{ upstream }};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $hindsight_connection;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+{% if streaming %}
+        # MCP and long-running calls stream their responses.
+        proxy_buffering off;
+        proxy_request_buffering off;
+{% endif %}
+{% endmacro %}
+{% macro locations(kind) %}
+{% if kind == 'api' %}
+    # Prometheus metrics stay internal.
+    location = /metrics {
+        return 404;
+    }
+
+    location / {
+{{ proxy_to('hindsight_api', true) }}    }
+{% elif kind == 'ui' %}
+    location / {
+{{ proxy_to('hindsight_ui', false) }}    }
+{% else %}
+    # One hostname for both: API paths go to the API, everything else to the UI.
+    location ~ ^/(v1|mcp|health|version)(/|$) {
+{{ proxy_to('hindsight_api', true) }}    }
+
+    location / {
+{{ proxy_to('hindsight_ui', false) }}    }
+{% endif %}
+{% endmacro %}
+{% set sites = [{'host': host_ui, 'kind': 'ui' if split_hosts | bool else 'combined'}]
+               + ([{'host': host_api, 'kind': 'api'}] if split_hosts | bool else []) %}
+{% for site in sites %}
+
+# ---------------------------------------------------------------- {{ site.host }} ({{ site.kind }})
+server {
+    listen {{ http_port }};
+{% if nginx_ipv6.stat.exists %}
+    listen [::]:{{ http_port }};
+{% endif %}
+    server_name {{ site.host }};
+    client_max_body_size 200m;
+
+    # Let's Encrypt HTTP-01 challenges.
+    location ^~ /.well-known/acme-challenge/ {
+        root {{ acme_webroot }};
+        default_type text/plain;
+    }
+
+{% if tls_live %}
+    location / {
+        return 301 https://$host{{ https_suffix }}$request_uri;
+    }
+{% else %}
+{{ locations(site.kind) }}{% endif %}
+}
+{% if tls_live %}
+
+server {
+    listen {{ https_port }} ssl;
+{% if nginx_ipv6.stat.exists %}
+    listen [::]:{{ https_port }} ssl;
+{% endif %}
+    server_name {{ site.host }};
+    client_max_body_size 200m;
+
+    ssl_certificate     {{ nginx_cert_file }};
+    ssl_certificate_key {{ nginx_key_file }};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:hindsight_ssl:10m;
+    ssl_session_timeout 1d;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+{{ locations(site.kind) }}}
+{% endif %}
+{% endfor %}

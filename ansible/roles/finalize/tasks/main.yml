@@ -1,0 +1,27 @@
+---
+- name: Wait for the Hindsight API to become healthy (first start runs migrations and loads models)
+  ansible.builtin.command: hsctl wait-healthy
+  changed_when: false
+
+- name: Enable the vector and graph extensions
+  ansible.builtin.command: hsctl ensure-extensions
+  register: finalize_ext
+  changed_when: false
+  when: db_internal | bool
+
+- name: Report database extensions
+  ansible.builtin.debug:
+    msg: "{{ finalize_ext.stdout }}"
+  when: db_internal | bool
+
+# Each backup source is restored once: a marker in the data directory prevents
+# a later install.sh run from overwriting newer data with the same backup.
+- name: Restore data from the backup
+  ansible.builtin.shell:
+    cmd: "hsctl restore {{ restore_from | quote }} --yes && touch {{ finalize_marker | quote }}"
+    creates: "{{ finalize_marker }}"
+  environment:
+    HS_PASSPHRASE: "{{ restore_passphrase if restore_passphrase else lookup('ansible.builtin.env', 'HS_PASSPHRASE') }}"
+  vars:
+    finalize_marker: "{{ data_root }}/.restored-{{ restore_from | hash('sha1') }}"
+  when: restore_from | length > 0 and db_internal | bool

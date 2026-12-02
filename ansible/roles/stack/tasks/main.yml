@@ -1,41 +1,20 @@
 ---
-- name: Install the custom TLS certificate
-  ansible.builtin.copy:
-    src: "{{ item.src }}"
-    dest: "{{ install_dir }}/certs/{{ item.dest }}"
-    remote_src: true
-    owner: root
-    group: root
-    mode: "0600"
-  loop:
-    - { src: "{{ tls_cert_file }}", dest: tls.crt }
-    - { src: "{{ tls_key_file }}", dest: tls.key }
-  loop_control:
-    label: "{{ item.dest }}"
-  when: tls_mode == 'custom'
-  notify: Restart caddy
-
-- name: Write the Caddy configuration
-  ansible.builtin.template:
-    src: Caddyfile.j2
-    dest: "{{ install_dir }}/caddy/Caddyfile"
-    mode: "0644"
-  notify: Restart caddy
-
 - name: Write the Hindsight environment file
   ansible.builtin.template:
-    src: hindsight.env.j2
+    src: "{{ playbook_dir }}/templates/hindsight.env.j2"
     dest: "{{ install_dir }}/hindsight.env"
     mode: "0600"
+  vars:
+    env_db_host: db
   no_log: true
 
 - name: Write the PostgreSQL environment file
   ansible.builtin.template:
-    src: db.env.j2
+    src: "{{ playbook_dir }}/templates/db.env.j2"
     dest: "{{ install_dir }}/db.env"
     mode: "0600"
   no_log: true
-  when: db_mode == 'internal'
+  when: db_internal | bool
 
 - name: Create extra.env for user-defined settings (never overwritten)
   ansible.builtin.copy:
@@ -43,17 +22,24 @@
     force: false
     mode: "0600"
     content: |
-      # Extra environment variables for the Hindsight container, one KEY=value per line.
-      # This file is never overwritten by the installer. After editing run:
-      #   docker compose up -d
+      # Extra environment variables for Hindsight, one KEY=value per line.
+      # This file is never overwritten by the installer. After editing, re-run
+      # install.sh (or: cd {{ install_dir }} && docker compose up -d).
       # Reference: https://hindsight.ai/oss/developer/configuration
 
 - name: Create the PostgreSQL data directory
   ansible.builtin.file:
-    path: "{{ install_dir }}/data/postgres"
+    path: "{{ data_root }}/postgres"
     state: directory
     mode: "0755"
-  when: db_mode == 'internal'
+  when: db_internal | bool
+
+- name: Copy the PostgreSQL image build files
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../images/postgres/"
+    dest: "{{ install_dir }}/postgres-image/"
+    mode: "0644"
+  when: db_internal | bool and postgres_build_local | bool
 
 - name: Write the Compose file
   ansible.builtin.template:
@@ -61,8 +47,25 @@
     dest: "{{ install_dir }}/docker-compose.yml"
     mode: "0640"
 
+- name: Load images from the offline archive
+  ansible.builtin.command: "docker load -i {{ images_archive | quote }}"
+  register: stack_load
+  changed_when: "'Loaded image' in stack_load.stdout"
+  when: images_archive | length > 0
+
+- name: Build the PostgreSQL image (pgvector + AGE)
+  ansible.builtin.command: docker compose build db
+  args:
+    chdir: "{{ install_dir }}"
+  register: stack_build
+  changed_when: false
+  retries: 2
+  delay: 10
+  until: stack_build.rc == 0
+  when: db_internal | bool and postgres_build_local | bool
+
 - name: Pull container images (the first run downloads several GB)
-  ansible.builtin.command: docker compose pull --quiet
+  ansible.builtin.command: docker compose pull --quiet --ignore-buildable
   args:
     chdir: "{{ install_dir }}"
   changed_when: false
@@ -70,7 +73,7 @@
   retries: 3
   delay: 10
   until: stack_pull.rc == 0
-  when: pull_images | bool
+  when: images_archive | length == 0 and pull_images | bool
 
 - name: Start the stack
   ansible.builtin.command: docker compose up -d --remove-orphans
@@ -78,38 +81,3 @@
     chdir: "{{ install_dir }}"
   register: stack_up
   changed_when: stack_up.stderr is search('Created|Recreated|Started')
-
-- name: Apply pending Caddy configuration changes
-  ansible.builtin.meta: flush_handlers
-
-- name: Wait for the Hindsight API to become healthy (first start runs migrations and loads models)
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ app_api_port }}/health"
-    status_code: [200, 401, 403]
-    timeout: 10
-  register: stack_health
-  retries: "{{ (health_timeout | int / 5) | int }}"
-  delay: 5
-  until: stack_health.status in [200, 401, 403]
-
-- name: Wait for the web UI
-  ansible.builtin.wait_for:
-    host: 127.0.0.1
-    port: "{{ app_ui_port }}"
-    timeout: 120
-
-- name: Wait for the reverse proxy
-  ansible.builtin.wait_for:
-    host: 127.0.0.1
-    port: "{{ https_port if tls_enabled | bool else http_port }}"
-    timeout: 60
-
-- name: Check the API through the reverse proxy
-  ansible.builtin.uri:
-    url: "http://127.0.0.1:{{ http_port }}/health"
-    status_code: [200, 401, 403]
-  register: stack_proxy
-  retries: 6
-  delay: 5
-  until: stack_proxy.status in [200, 401, 403]
-  when: tls_mode == 'none'

@@ -8,7 +8,7 @@
 
 - name: Add the Docker yum repository
   ansible.builtin.get_url:
-    url: "https://download.docker.com/linux/{{ docker_repo_flavour }}/docker-ce.repo"
+    url: "{{ docker_repo_url }}/linux/{{ docker_repo_flavour }}/docker-ce.repo"
     dest: /etc/yum.repos.d/docker-ce.repo
     mode: "0644"
 

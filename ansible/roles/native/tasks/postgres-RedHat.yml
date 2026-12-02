@@ -1,0 +1,82 @@
+---
+- name: Set PostgreSQL service facts
+  ansible.builtin.set_fact:
+    native_pg_service: "postgresql-{{ pg_version }}"
+    native_pg_data: "{{ data_root }}/postgres/{{ pg_version }}/data"
+
+- name: Add the PostgreSQL (PGDG) yum repository
+  ansible.builtin.dnf:
+    name: "{{ pgdg_yum_url }}/reporpms/EL-{{ ansible_facts['distribution_major_version'] }}-{{ ansible_facts['architecture'] }}/pgdg-redhat-repo-latest.noarch.rpm"
+    state: present
+    disable_gpg_check: true
+
+# The distribution's own postgresql module would shadow the PGDG packages.
+- name: Disable the distribution PostgreSQL module
+  ansible.builtin.command: dnf -qy module disable postgresql
+  changed_when: false
+  failed_when: false
+
+- name: Install PostgreSQL with pgvector
+  ansible.builtin.dnf:
+    name:
+      - "postgresql{{ pg_version }}-server"
+      - "postgresql{{ pg_version }}-contrib"
+      - "pgvector_{{ pg_version }}"
+    state: present
+
+- name: Install the Apache AGE graph extension
+  ansible.builtin.dnf:
+    name: "age_{{ pg_version }}"
+    state: present
+  register: native_age
+  failed_when: false
+
+- name: Warn when Apache AGE is not available
+  ansible.builtin.debug:
+    msg: "The package age_{{ pg_version }} could not be installed, so the graph extension is unavailable: {{ native_age.msg | default('') }}"
+  when: native_age.rc | default(0) != 0
+
+- name: Create the PostgreSQL data directory
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0700"
+  loop:
+    - "{{ data_root }}/postgres"
+    - "{{ data_root }}/postgres/{{ pg_version }}"
+    - "{{ native_pg_data }}"
+
+- name: Label the data directory for PostgreSQL (SELinux)
+  ansible.builtin.shell: >-
+    semanage fcontext -a -t postgresql_db_t {{ (data_root ~ '/postgres(/.*)?') | quote }} 2>/dev/null
+    || semanage fcontext -m -t postgresql_db_t {{ (data_root ~ '/postgres(/.*)?') | quote }};
+    restorecon -R {{ (data_root ~ '/postgres') | quote }}
+  changed_when: false
+  when: ansible_facts['selinux']['status'] | default('disabled') == 'enabled'
+
+- name: Create the PostgreSQL service drop-in directory
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ native_pg_service }}.service.d"
+    state: directory
+    mode: "0755"
+
+- name: Point the PostgreSQL service at the data directory
+  ansible.builtin.copy:
+    dest: "/etc/systemd/system/{{ native_pg_service }}.service.d/hindsight.conf"
+    mode: "0644"
+    content: |
+      [Service]
+      Environment=PGDATA={{ native_pg_data }}
+  register: native_pg_dropin
+
+- name: Reload systemd
+  ansible.builtin.systemd:
+    daemon_reload: true
+  when: native_pg_dropin is changed
+
+- name: Initialise the database cluster
+  ansible.builtin.command:
+    cmd: "/usr/pgsql-{{ pg_version }}/bin/postgresql-{{ pg_version }}-setup initdb"
+    creates: "{{ native_pg_data }}/PG_VERSION"

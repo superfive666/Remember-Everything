@@ -1,0 +1,20 @@
+[Unit]
+Description=Hindsight Control Plane (web UI)
+After=network-online.target hindsight-api.service
+Wants=network-online.target
+
+[Service]
+User=hindsight
+Group=hindsight
+WorkingDirectory={{ data_root }}/hindsight-home
+Environment=HOME={{ data_root }}/hindsight-home
+Environment=PATH={{ install_dir }}/node/bin:/usr/local/bin:/usr/bin:/bin
+Environment=NODE_ENV=production
+EnvironmentFile={{ install_dir }}/hindsight.env
+EnvironmentFile=-{{ install_dir }}/extra.env
+ExecStart={{ install_dir }}/ui/bin/hindsight-control-plane --port {{ app_ui_port }} --api-url http://127.0.0.1:{{ app_api_port }}
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

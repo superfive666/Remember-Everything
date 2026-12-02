@@ -1,0 +1,87 @@
+---
+- name: Enable and start PostgreSQL
+  ansible.builtin.systemd:
+    name: "{{ native_pg_service }}"
+    state: started
+    enabled: true
+
+- name: Locate pg_hba.conf
+  ansible.builtin.command: runuser -u postgres -- psql -tAc "SHOW hba_file"
+  args:
+    chdir: /
+  register: native_hba
+  changed_when: false
+  retries: 10
+  delay: 3
+  until: native_hba.rc == 0
+
+# Hindsight and hsctl connect over 127.0.0.1 with a password.
+- name: Allow password logins from this machine
+  ansible.builtin.lineinfile:
+    path: "{{ native_hba.stdout | trim }}"
+    line: "host    all             all             127.0.0.1/32            scram-sha-256"
+    regexp: '^host\s+all\s+all\s+127\.0\.0\.1/32\s'
+    insertbefore: '^(host|local)\s'
+    firstmatch: true
+  notify: Restart postgresql
+
+- name: Keep PostgreSQL on the loopback interface
+  ansible.builtin.lineinfile:
+    path: "{{ native_hba.stdout | trim | dirname }}/postgresql.conf"
+    regexp: '^#?\s*{{ item.key }}\s*='
+    line: "{{ item.key }} = '{{ item.value }}'"
+  loop:
+    - { key: listen_addresses, value: localhost }
+    - { key: password_encryption, value: scram-sha-256 }
+  loop_control:
+    label: "{{ item.key }}"
+  notify: Restart postgresql
+
+- name: Apply PostgreSQL configuration changes
+  ansible.builtin.meta: flush_handlers
+
+- name: Check whether the database role exists
+  ansible.builtin.command:
+    cmd: runuser -u postgres -- psql -tA -f -
+    chdir: /
+    stdin: "SELECT 1 FROM pg_roles WHERE rolname = '{{ db_user | replace(\"'\", \"''\") }}';"
+  register: native_role
+  changed_when: false
+  retries: 10
+  delay: 3
+  until: native_role.rc == 0
+
+# The role is a superuser, like the one in the container image: Hindsight's
+# migrations create extensions, and hsctl uses it to dump and restore.
+- name: Create the database role
+  ansible.builtin.command:
+    cmd: runuser -u postgres -- psql -v ON_ERROR_STOP=1 -f -
+    chdir: /
+    stdin: >-
+      CREATE ROLE "{{ db_user | replace('"', '""') }}" LOGIN SUPERUSER
+      PASSWORD '{{ db_password | replace("'", "''") }}';
+  changed_when: true
+  no_log: true
+  when: native_role.stdout | trim != '1'
+
+- name: Check whether the database exists
+  ansible.builtin.command:
+    cmd: runuser -u postgres -- psql -tA -f -
+    chdir: /
+    stdin: "SELECT 1 FROM pg_database WHERE datname = '{{ db_name | replace(\"'\", \"''\") }}';"
+  register: native_db
+  changed_when: false
+
+- name: Create the database
+  ansible.builtin.command: runuser -u postgres -- createdb -O {{ db_user | quote }} {{ db_name | quote }}
+  args:
+    chdir: /
+  changed_when: true
+  when: native_db.stdout | trim != '1'
+
+- name: Write the database settings for hsctl
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/db.env.j2"
+    dest: "{{ install_dir }}/db.env"
+    mode: "0600"
+  no_log: true

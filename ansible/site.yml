@@ -1,17 +1,35 @@
 ---
-- name: Deploy Hindsight all-in-one (Hindsight + PostgreSQL + Caddy)
+- name: Deploy Hindsight all-in-one (Hindsight + PostgreSQL + nginx)
   hosts: all
   become: true
   gather_facts: true
+  # Defaults for every setting; the user's config.yml (-e @config.yml) wins.
+  vars_files:
+    - "{{ playbook_dir }}/../config.example.yml"
+  environment: "{{ proxy_env }}"
   roles:
     - role: common
       tags: [common]
+    - role: storage
+      tags: [storage]
+    - role: tools
+      tags: [tools]
     - role: docker
       tags: [docker]
+      when: deploy_mode == 'compose'
+    - role: stack
+      tags: [stack]
+      when: deploy_mode == 'compose'
+    - role: native
+      tags: [native]
+      when: deploy_mode == 'native'
+    - role: k8s
+      tags: [k8s]
+      when: deploy_mode == 'k8s'
+    - role: finalize
+      tags: [finalize]
+    - role: nginx
+      tags: [nginx]
     - role: firewall
       tags: [firewall]
       when: manage_firewall | bool
-    - role: stack
-      tags: [stack]
-    - role: backup
-      tags: [backup]

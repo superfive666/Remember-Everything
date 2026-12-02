@@ -1,0 +1,140 @@
+---
+- name: Set Kubernetes command facts
+  ansible.builtin.set_fact:
+    k8s_kubectl: "{{ 'k3s kubectl' if k8s_install_k3s | bool else 'kubectl' }}"
+    k8s_env:
+      KUBECONFIG: "{{ kubeconfig }}"
+
+# ---- K3s -------------------------------------------------------------------
+- name: Create the K3s configuration directory
+  ansible.builtin.file:
+    path: /etc/rancher/k3s
+    state: directory
+    mode: "0755"
+  when: k8s_install_k3s | bool
+
+- name: Configure private registry credentials for K3s
+  ansible.builtin.template:
+    src: registries.yaml.j2
+    dest: /etc/rancher/k3s/registries.yaml
+    mode: "0600"
+  no_log: true
+  register: k8s_registries
+  when: k8s_install_k3s | bool and image_registry | length > 0 and registry_username | length > 0
+
+- name: Download the K3s installer
+  ansible.builtin.get_url:
+    url: "{{ k3s_install_url }}"
+    dest: /usr/local/bin/k3s-install.sh
+    mode: "0755"
+  when: k8s_install_k3s | bool
+
+# Traefik and the service load balancer are disabled: nginx on the host is the
+# only entry point. Volumes are placed under the data directory.
+- name: Install single-node K3s
+  ansible.builtin.command:
+    cmd: /usr/local/bin/k3s-install.sh
+    creates: /usr/local/bin/k3s
+  environment:
+    INSTALL_K3S_EXEC: >-
+      server --disable traefik --disable servicelb --write-kubeconfig-mode 600
+      --default-local-storage-path {{ data_root }}/k3s-storage
+  when: k8s_install_k3s | bool
+
+- name: Restart K3s to pick up registry credentials
+  ansible.builtin.systemd:
+    name: k3s
+    state: restarted
+  when: k8s_registries is changed
+
+- name: Wait for the Kubernetes node to be ready
+  ansible.builtin.command: "{{ k8s_kubectl }} wait --for=condition=Ready node --all --timeout=30s"
+  environment: "{{ k8s_env }}"
+  register: k8s_node
+  changed_when: false
+  retries: 20
+  delay: 10
+  until: k8s_node.rc == 0
+
+- name: Import images from the offline archive
+  ansible.builtin.shell:
+    cmd: "set -o pipefail; gzip -dc -f {{ images_archive | quote }} | k3s ctr images import -"
+    executable: /bin/bash
+  changed_when: true
+  when: k8s_install_k3s | bool and images_archive | length > 0
+
+# ---- Helm ------------------------------------------------------------------
+- name: Check for Helm
+  ansible.builtin.stat:
+    path: /usr/local/bin/helm
+  register: k8s_helm_bin
+
+- name: Download Helm
+  ansible.builtin.get_url:
+    url: "{{ helm_download_url }}/helm-{{ helm_version }}-linux-{{ arch_map[ansible_facts['architecture']].deb }}.tar.gz"
+    dest: "{{ install_dir }}/helm-{{ helm_version }}.tar.gz"
+    mode: "0644"
+  when: not k8s_helm_bin.stat.exists
+
+- name: Unpack Helm
+  ansible.builtin.unarchive:
+    src: "{{ install_dir }}/helm-{{ helm_version }}.tar.gz"
+    dest: /usr/local/bin
+    remote_src: true
+    extra_opts:
+      - --strip-components=1
+      - "linux-{{ arch_map[ansible_facts['architecture']].deb }}/helm"
+    mode: "0755"
+  when: not k8s_helm_bin.stat.exists
+
+- name: Log Helm in to the private registry
+  ansible.builtin.command:
+    cmd: "helm registry login --username {{ registry_username | quote }} --password-stdin {{ image_registry.split('/')[0] | quote }}"
+    stdin: "{{ registry_password }}"
+  changed_when: false
+  no_log: true
+  when: image_registry | length > 0 and registry_username | length > 0 and helm_chart is match('^oci://')
+
+# ---- Hindsight -------------------------------------------------------------
+- name: Write the Helm values
+  ansible.builtin.template:
+    src: helm-values.yml.j2
+    dest: "{{ install_dir }}/helm-values.yml"
+    mode: "0600"
+  no_log: true
+
+- name: Deploy Hindsight with Helm (the first run downloads several GB)
+  ansible.builtin.command:
+    cmd: >-
+      helm upgrade --install hindsight {{ helm_chart | quote }}
+      {{ ('--version ' ~ hindsight_version) if hindsight_version != 'latest' else '' }}
+      --namespace {{ k8s_namespace | quote }} --create-namespace
+      --values {{ install_dir }}/helm-values.yml
+      --wait --timeout {{ health_timeout | int }}s
+  environment: "{{ k8s_env }}"
+  changed_when: true
+
+- name: Look up the API service address
+  ansible.builtin.command: >-
+    {{ k8s_kubectl }} -n {{ k8s_namespace | quote }} get svc -l app.kubernetes.io/component=api
+    -o jsonpath={.items[0].spec.clusterIP}:{.items[0].spec.ports[0].port}
+  environment: "{{ k8s_env }}"
+  register: k8s_api_svc
+  changed_when: false
+  failed_when: k8s_api_svc.rc != 0 or k8s_api_svc.stdout is not match('^[0-9.]+:[0-9]+$')
+
+- name: Look up the web UI service address
+  ansible.builtin.command: >-
+    {{ k8s_kubectl }} -n {{ k8s_namespace | quote }} get svc -l app.kubernetes.io/component=control-plane
+    -o jsonpath={.items[0].spec.clusterIP}:{.items[0].spec.ports[0].port}
+  environment: "{{ k8s_env }}"
+  register: k8s_ui_svc
+  changed_when: false
+  failed_when: k8s_ui_svc.rc != 0 or k8s_ui_svc.stdout is not match('^[0-9.]+:[0-9]+$')
+
+# nginx on the host reaches the services through their cluster IPs, which are
+# routable from the node itself.
+- name: Point nginx at the cluster services
+  ansible.builtin.set_fact:
+    upstream_api: "{{ k8s_api_svc.stdout }}"
+    upstream_ui: "{{ k8s_ui_svc.stdout }}"

@@ -1,0 +1,11 @@
+---
+skip_list:
+  - yaml[line-length]
+  # Only ansible.builtin modules are used so that the stock ansible-core
+  # package is enough; `mount` lives in the ansible.posix collection.
+  - command-instead-of-module
+  # A few steps must run inline, in order, right after the change they follow.
+  - no-handler
+  # upstream_api / upstream_ui are deliberately shared between roles.
+  - var-naming[no-role-prefix]
+  - jinja[spacing]

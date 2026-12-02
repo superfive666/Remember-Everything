@@ -1,62 +1,60 @@
 ---
-# Defaults for every setting. install.sh overrides them with config.yml
-# (passed as extra vars), so normally nothing here needs editing.
+# Derived values only. Every user-facing setting, with its default and its
+# documentation, lives in config.example.yml (loaded by site.yml) and is
+# overridden by the user's config.yml.
 
-# --- access ---------------------------------------------------------------
-domain: ""
-server_address: ""
-tls_mode: none            # letsencrypt | custom | selfsigned | none
-acme_email: ""
-tls_cert_file: ""
-tls_key_file: ""
-http_port: 80
-https_port: 443
+data_root: >-
+  {{ data_dir if data_dir
+     else ((data_mount_point ~ '/hindsight') if data_disk_device else (install_dir ~ '/data')) }}
+backup_dir: "{{ data_root }}/backups"
 
-# --- authentication -------------------------------------------------------
-auth_enabled: true
-api_key: ""
-ui_access_key: ""
-
-# --- LLM ------------------------------------------------------------------
-llm_provider: openai
-llm_model: ""
-llm_api_key: ""
-llm_base_url: ""
-
-# --- database -------------------------------------------------------------
-db_mode: internal         # internal | external
-db_name: hindsight_db
-db_user: hindsight_user
-db_password: ""
-db_external_url: ""
-
-# --- deployment -----------------------------------------------------------
-install_dir: /opt/hindsight
-hindsight_version: latest
-app_api_port: 8888        # bound to 127.0.0.1 only
-app_ui_port: 9999         # bound to 127.0.0.1 only
-backup_enabled: true
-backup_time: "03:30"
-backup_retention_days: 7
-manage_firewall: true
-
-# --- advanced (not asked by the wizard) -----------------------------------
-hindsight_image: images.hindsight.ai/hindsight
-postgres_image: pgvector/pgvector:pg18
-caddy_image: caddy:2
-pull_images: true
-# Seconds to wait for the API to report healthy after (re)start.
-health_timeout: 900
-# Requests matching these paths go to the API (port 8888); everything else
-# goes to the web UI (port 9999). /metrics is deliberately not exposed.
-api_paths:
-  - /v1/*
-  - /mcp
-  - /mcp/*
-  - /health
-  - /health/*
-  - /version
-
-# --- derived --------------------------------------------------------------
-public_host: "{{ domain if domain else server_address }}"
+host_ui: "{{ domain_ui if domain_ui else server_address }}"
+host_api: "{{ domain_api if domain_api else host_ui }}"
+split_hosts: "{{ host_api != host_ui }}"
 tls_enabled: "{{ tls_mode != 'none' }}"
+
+db_internal: "{{ db_mode == 'internal' }}"
+backup_active: "{{ db_internal | bool and (backup_enabled | bool or backup_s3_enabled | bool) }}"
+has_systemd: "{{ ansible_facts['service_mgr'] == 'systemd' }}"
+
+# --- proxy ------------------------------------------------------------------
+https_proxy_effective: "{{ https_proxy if https_proxy else http_proxy }}"
+no_proxy_effective: "{{ no_proxy }},db,hindsight,host.docker.internal,.svc,.cluster.local,10.42.0.0/16,10.43.0.0/16"
+proxy_env: >-
+  {{ {'http_proxy': http_proxy, 'HTTP_PROXY': http_proxy,
+      'https_proxy': https_proxy_effective, 'HTTPS_PROXY': https_proxy_effective,
+      'no_proxy': no_proxy_effective, 'NO_PROXY': no_proxy_effective}
+     if http_proxy else {} }}
+
+# --- images -----------------------------------------------------------------
+hindsight_image_effective: >-
+  {{ hindsight_image if hindsight_image
+     else ((image_registry ~ '/hindsight') if image_registry else 'images.hindsight.ai/hindsight') }}
+# Build the PostgreSQL image (pgvector + AGE) on this host unless one is supplied.
+postgres_build_local: "{{ not postgres_image and not image_registry and not images_archive }}"
+postgres_image_effective: >-
+  {{ postgres_image if postgres_image
+     else ((image_registry ~ '/hindsight-postgres:' ~ pg_version) if image_registry
+           else ('hindsight-postgres:' ~ pg_version)) }}
+k8s_api_image: "{{ (image_registry ~ '/hindsight-api') if image_registry else '' }}"
+k8s_ui_image: "{{ (image_registry ~ '/hindsight-control-plane') if image_registry else '' }}"
+k8s_postgres_image: >-
+  {{ postgres_image if postgres_image
+     else ((image_registry ~ '/hindsight-postgres:' ~ pg_version) if image_registry
+           else (('hindsight-postgres:' ~ pg_version) if images_archive
+                 else ('pgvector/pgvector:pg' ~ pg_version))) }}
+
+# Internal switch (not in config.yml): skip `docker compose pull`.
+pull_images: true
+
+# --- upstreams for nginx (the k8s role replaces these with ClusterIPs) --------
+upstream_api: "127.0.0.1:{{ app_api_port }}"
+upstream_ui: "127.0.0.1:{{ app_ui_port }}"
+
+# --- fixed paths --------------------------------------------------------------
+nginx_cert_dir: /etc/nginx/hindsight-certs
+acme_webroot: /var/www/hindsight-acme
+acme_cert_name: hindsight
+arch_map:
+  x86_64: { deb: amd64, node: x64 }
+  aarch64: { deb: arm64, node: arm64 }

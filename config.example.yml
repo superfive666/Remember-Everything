@@ -1,50 +1,220 @@
-# Hindsight 一体机部署配置样例（用于无人值守安装）
+# =============================================================================
+# Hindsight 一体机部署配置 —— 全部可配置参数都在这一个文件里
 #
-#   cp config.example.yml config.yml   # 按需修改
-#   sudo ./install.sh -y
+# 标记说明：
+#   [必填]  必须填写，否则无法部署
+#   [按需]  只有在某个选项开启时才需要填写（条件写在注释里）
+#   [可选]  有默认值，不改也能部署
 #
-# 留空的密钥（api_key / ui_access_key / db_password）会在首次安装时自动生成并写回本文件。
-# 注意：install.sh 会把本文件重写为标准格式，注释不会保留。
+# 用法：
+#   sudo ./install.sh --init-config   生成本文件的副本 config.yml，手工编辑
+#   sudo ./install.sh -y              按 config.yml 无人值守部署
+#   sudo ./install.sh                 交互问答（会把答案写回 config.yml）
+#
+# 格式要求：每行一个 `键: 值`，字符串用双引号；密钥类字段保留 `!unsafe` 前缀。
+# 留空的密钥（api_key / ui_access_key / db_password）首次安装时自动生成并写回。
+# 本文件含密钥，权限应为 600，请勿提交到版本库。
+# =============================================================================
 
-# ---- 访问地址与 TLS -------------------------------------------------------
-domain: ""                 # 域名，如 memory.example.com；没有就留空
-server_address: ""         # 没有域名时用于访问的本机 IP；留空自动探测
-tls_mode: "none"           # letsencrypt | custom | selfsigned | none
-                           #   letsencrypt 自动申请/续期证书，需要 domain，且 80/443 公网可达
-                           #   custom      使用 tls_cert_file / tls_key_file
-                           #   selfsigned  自签证书
-                           #   none        仅 HTTP
-acme_email: ""             # Let's Encrypt 到期提醒邮箱（可选）
-tls_cert_file: ""          # tls_mode=custom 时：证书 PEM 路径（含完整链）
-tls_key_file: ""           # tls_mode=custom 时：私钥 PEM 路径
+# ----------------------------------------------------------------------------
+# 1. 部署方式
+# ----------------------------------------------------------------------------
+# [必填] compose = Docker Compose（推荐）
+#        native  = 裸机部署（PostgreSQL、Hindsight 直接装在系统上，systemd 管理）
+#        k8s     = 单机 K3s + Helm chart
+deploy_mode: "compose"
+# [可选] 安装目录（配置、脚本、Compose 文件等）
+install_dir: "/opt/hindsight"
+# [可选] Hindsight 版本。latest 或具体版本号（如 1.3.0），生产环境建议固定
+hindsight_version: "latest"
+
+# ----------------------------------------------------------------------------
+# 2. 访问地址、域名与证书（由本机 nginx 统一对外）
+# ----------------------------------------------------------------------------
+# [按需] 管理界面域名，如 ui.example.com。没有域名则留空
+domain_ui: ""
+# [按需] API 域名，如 api.example.com。留空表示与界面共用 domain_ui（按路径分流）
+domain_api: ""
+# [按需] 没有域名时用户访问本机所用的 IP；留空自动探测
+server_address: ""
+# [必填] letsencrypt = 自动申请并续期证书（需要域名，且 80/443 公网可达）
+#        custom      = 使用下面 tls_cert_file / tls_key_file 指定的证书
+#        selfsigned  = 自签证书
+#        none        = 仅 HTTP
+tls_mode: "none"
+# [可选] Let's Encrypt 到期提醒邮箱
+acme_email: ""
+# [按需] tls_mode=custom：证书（PEM，含完整链，需同时覆盖界面和 API 域名）与私钥路径
+tls_cert_file: ""
+tls_key_file: ""
+# [可选] 对外端口。tls_mode=letsencrypt 时必须是 80 / 443
 http_port: 80
 https_port: 443
 
-# ---- 访问鉴权 -------------------------------------------------------------
-auth_enabled: true         # false = 任何人都能访问，仅限可信内网
-api_key: ""                # 调用 API 用：Authorization: Bearer <api_key>
-ui_access_key: ""          # 登录管理界面用
+# ----------------------------------------------------------------------------
+# 3. 访问鉴权
+# ----------------------------------------------------------------------------
+# [必填] true = 调用 API 需要 Authorization: Bearer <api_key>，登录界面需要 ui_access_key
+#        false = 任何人都能访问，仅限可信内网
+auth_enabled: true
+# [可选] 留空自动生成
+api_key: !unsafe ""
+ui_access_key: !unsafe ""
 
-# ---- 大模型 ---------------------------------------------------------------
-llm_provider: "openai"     # openai / anthropic / gemini / groq / deepseek / ollama ...
-                           # 完整列表：https://hindsight.ai/oss/developer/models
-llm_model: ""              # 留空使用该服务商的默认模型
-llm_api_key: "sk-xxx"
-llm_base_url: ""           # OpenAI 兼容接口或 Ollama 时填写，如 http://host.docker.internal:11434/v1
+# ----------------------------------------------------------------------------
+# 4. 大模型（LLM）
+# ----------------------------------------------------------------------------
+# [必填] openai / anthropic / gemini / groq / deepseek / ollama ...
+#        完整列表：https://hindsight.ai/oss/developer/models
+llm_provider: "openai"
+# [按需] 模型名称。ollama 和自定义接口必填，其余留空使用默认模型
+llm_model: ""
+# [必填] 大模型 API Key（ollama 等无需密钥的可留空）
+llm_api_key: !unsafe ""
+# [按需] OpenAI 兼容接口或 Ollama 的地址，如 http://host.docker.internal:11434/v1
+llm_base_url: ""
 
-# ---- 数据库 ---------------------------------------------------------------
-db_mode: "internal"        # internal = 本机部署 PostgreSQL+pgvector；external = 使用已有数据库
+# ----------------------------------------------------------------------------
+# 5. 数据库（PostgreSQL，自带 pgvector 向量插件与 Apache AGE 图插件）
+# ----------------------------------------------------------------------------
+# [必填] internal = 在本机部署 PostgreSQL；external = 使用已有数据库
+db_mode: "internal"
+# [可选] PostgreSQL 大版本（内置数据库）。装好后不要随意更改
+pg_version: 17
+# [可选] 库名与用户名
 db_name: "hindsight_db"
 db_user: "hindsight_user"
-db_password: ""            # 仅首次初始化数据库时生效
-db_external_url: ""        # db_mode=external 时：postgresql://user:pass@host:5432/db
+# [可选] 留空自动生成。只在首次初始化数据库时生效
+db_password: !unsafe ""
+# [按需] db_mode=external：postgresql://user:pass@host:5432/db
+db_external_url: !unsafe ""
 
-# ---- 部署 -----------------------------------------------------------------
-install_dir: "/opt/hindsight"
-hindsight_version: "latest"   # 生产环境建议写具体版本号
-app_api_port: 8888            # 仅监听 127.0.0.1，供本机调试
-app_ui_port: 9999             # 仅监听 127.0.0.1
-backup_enabled: true          # 每日 pg_dump（仅内置数据库）
+# ----------------------------------------------------------------------------
+# 6. 数据盘
+# ----------------------------------------------------------------------------
+# [可选] 独立数据盘设备，如 /dev/sdb 或 /dev/nvme1n1。留空表示数据放在系统盘。
+#        空白盘会被分区（GPT，单分区）、格式化并挂载；已有文件系统的盘只挂载、
+#        不会格式化；有其他内容的盘会被拒绝，安装器绝不清除已有数据。
+data_disk_device: ""
+# [可选] 文件系统：ext4 或 xfs
+data_disk_fstype: "ext4"
+# [可选] 数据盘挂载路径
+data_mount_point: "/data"
+# [可选] 数据目录（数据库数据、备份）。留空时：有数据盘 = <data_mount_point>/hindsight，
+#        没有数据盘 = <install_dir>/data
+data_dir: ""
+# [可选] Docker 镜像与容器的存放目录（compose 模式）。留空使用 Docker 默认的 /var/lib/docker
+docker_data_root: ""
+
+# ----------------------------------------------------------------------------
+# 7. 网络：代理与软件源（目标机器不能直接访问外网时填写）
+# ----------------------------------------------------------------------------
+# [可选] 出站代理，如 http://10.0.0.1:7890。会同时配置给 apt / yum(dnf)、Docker、
+#        K3s、pip、npm 以及 Hindsight 自身（访问大模型和下载模型文件）
+http_proxy: ""
+# [可选] 留空则与 http_proxy 相同
+https_proxy: ""
+# [可选] 不走代理的地址，逗号分隔。本机与内部服务地址会自动追加
+no_proxy: "localhost,127.0.0.1,::1"
+# [可选] Docker Hub 加速地址，逗号分隔，如 https://mirror.example.com
+docker_registry_mirrors: ""
+# [可选] Docker CE 软件源地址，可换成镜像站，如 https://mirrors.aliyun.com/docker-ce
+docker_repo_url: "https://download.docker.com"
+# [可选] pip 镜像（native 模式），如 https://pypi.tuna.tsinghua.edu.cn/simple
+pip_index_url: ""
+# [可选] npm 镜像（native 模式），如 https://registry.npmmirror.com
+npm_registry: ""
+# [可选] Hugging Face 镜像（下载向量/重排模型），如 https://hf-mirror.com
+hf_endpoint: ""
+
+# ----------------------------------------------------------------------------
+# 8. 镜像来源（私有仓库 / 离线包）
+# ----------------------------------------------------------------------------
+# [可选] 私有镜像仓库前缀，如 registry.example.com/hindsight。填写后从这里拉取：
+#          <前缀>/hindsight:<版本>            （compose）
+#          <前缀>/hindsight-api:<版本>        （k8s）
+#          <前缀>/hindsight-control-plane:<版本>（k8s）
+#          <前缀>/hindsight-postgres:<pg版本>  （带 pgvector + AGE 的 PostgreSQL）
+#        用 scripts/mirror-images.sh push <前缀> 可以把这些镜像推到你的仓库
+image_registry: ""
+# [按需] 私有仓库需要登录时填写
+registry_username: ""
+registry_password: !unsafe ""
+# [可选] 离线镜像包路径（scripts/mirror-images.sh save 生成的 .tar.gz）。
+#        填写后直接导入，不再联网拉取
+images_archive: ""
+# [可选] 完整镜像名覆盖（不含 tag / 含 tag），一般不需要填
+hindsight_image: ""
+postgres_image: ""
+
+# ----------------------------------------------------------------------------
+# 9. 备份
+# ----------------------------------------------------------------------------
+# [可选] 每日自动备份数据库（仅内置数据库）
+backup_enabled: true
+# [可选] 每天备份时间 HH:MM 与本地保留天数
 backup_time: "03:30"
 backup_retention_days: 7
-manage_firewall: true         # ufw / firewalld 已启用时自动放行 http_port / https_port
+# [可选] 填写后，每日备份文件用该口令做 AES-256 加密（恢复时需要同一口令）
+backup_passphrase: !unsafe ""
+# [可选] 同时上传到 S3 兼容对象存储
+backup_s3_enabled: false
+# [按需] backup_s3_enabled=true：
+#        endpoint 留空表示 AWS S3；MinIO / 其他厂商填完整地址，如 https://s3.example.com
+backup_s3_endpoint: ""
+backup_s3_region: "us-east-1"
+backup_s3_bucket: ""
+backup_s3_prefix: "hindsight"
+backup_s3_access_key: !unsafe ""
+backup_s3_secret_key: !unsafe ""
+# [可选] true = 路径风格（MinIO、多数自建存储）；false = 虚拟主机风格（阿里云 OSS 等）
+backup_s3_path_style: true
+# [可选] S3 上保留天数，0 表示不清理
+backup_s3_retention_days: 30
+
+# ----------------------------------------------------------------------------
+# 10. 从备份恢复（迁移 / 灾备）
+# ----------------------------------------------------------------------------
+# [可选] 部署完成后从该备份恢复数据，每个备份只恢复一次。支持：
+#          本地文件：hsctl backup 的 .sql.gz / .sql.gz.gpg，或 hsctl export 的迁移包 .tar.gpg
+#          S3：s3://<对象键>，或 s3://latest 表示最新一份
+restore_from: ""
+# [按需] 备份已加密时的口令。也可以不写在这里，改用环境变量 HS_PASSPHRASE
+restore_passphrase: !unsafe ""
+
+# ----------------------------------------------------------------------------
+# 11. 其他
+# ----------------------------------------------------------------------------
+# [可选] ufw / firewalld 已启用时自动放行 http_port / https_port
+manage_firewall: true
+# [可选] Hindsight 在本机回环地址上的端口（compose / native）
+app_api_port: 8888
+app_ui_port: 9999
+# [可选] 等待服务启动完成的最长秒数（首次启动要下载模型，较慢）
+health_timeout: 900
+
+# ----------------------------------------------------------------------------
+# 12. K3s / Helm（仅 deploy_mode=k8s）
+# ----------------------------------------------------------------------------
+# [可选] true = 在本机安装单节点 K3s；false = 使用 kubeconfig 指向的已有集群
+k8s_install_k3s: true
+kubeconfig: "/etc/rancher/k3s/k3s.yaml"
+k8s_namespace: "hindsight"
+# [可选] Helm chart 地址，可换成私有仓库中的副本
+helm_chart: "oci://images.hindsight.ai/charts/hindsight"
+# [可选] K3s 安装脚本与 Helm 下载地址，可换成镜像站
+k3s_install_url: "https://get.k3s.io"
+helm_download_url: "https://get.helm.sh"
+helm_version: "v3.16.4"
+# [可选] 集群内 PostgreSQL 数据卷大小
+k8s_pg_storage_size: "20Gi"
+
+# ----------------------------------------------------------------------------
+# 13. 裸机部署（仅 deploy_mode=native）
+# ----------------------------------------------------------------------------
+# [可选] Node.js 下载地址与版本（管理界面需要），可换成镜像站
+node_dist_url: "https://nodejs.org/dist"
+node_version: "22.12.0"
+# [可选] PostgreSQL 官方软件源（PGDG）地址，可换成镜像站
+pgdg_apt_url: "https://apt.postgresql.org/pub/repos/apt"
+pgdg_yum_url: "https://download.postgresql.org/pub/repos/yum"

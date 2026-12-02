@@ -2,7 +2,9 @@
 # Hindsight + PostgreSQL all-in-one installer.
 #
 #   sudo ./install.sh                     交互式安装 / 更新
-#   sudo ./install.sh --config my.yml -y  无人值守安装
+#   sudo ./install.sh --init-config       生成完整配置文件 config.yml，手工编辑
+#   sudo ./install.sh -y                  按 config.yml 无人值守安装
+#   sudo ./install.sh --restore-from F    部署并从备份 / 迁移包恢复数据
 #
 set -Eeuo pipefail
 
@@ -19,19 +21,27 @@ source "$ROOT_DIR/scripts/lib/wizard.sh"
 CONFIG_FILE="$ROOT_DIR/config.yml"
 ASSUME_YES=false
 CONFIG_ONLY=false
+INIT_CONFIG=false
+RESTORE_FROM=''
 EXTRA_ANSIBLE_ARGS=()
 
 usage() {
   cat <<EOF
 用法: sudo ./install.sh [选项] [-- 传给 ansible-playbook 的参数]
 
-  -c, --config FILE   使用指定的配置文件（默认：${ROOT_DIR}/config.yml）
-  -y, --yes           无人值守：不提问，直接按配置文件部署
-      --config-only   只运行问答并生成配置文件，不部署
-  -h, --help          显示帮助
+  -c, --config FILE      使用指定的配置文件（默认：${ROOT_DIR}/config.yml）
+      --init-config      生成包含全部参数（标明必填/可选）的配置文件后退出，供手工编辑
+  -y, --yes              无人值守：不提问，直接按配置文件部署
+      --config-only      只运行问答并生成配置文件，不部署
+      --restore-from SRC 部署完成后从备份恢复。SRC 可以是本地备份文件、
+                         hsctl export 生成的迁移包（.tar.gpg），或 s3://latest
+  -h, --help             显示帮助
 
-首次运行会逐项提问并把答案保存到配置文件；再次运行会以现有配置为默认值，
-可用于修改配置或升级版本。配置文件字段说明见 config.example.yml。
+三种配置方式：
+  1) 直接运行，按提示回答关键问题（其余参数取默认值）
+  2) --init-config 生成 config.yml，编辑后用 -y 部署
+  3) 两者结合：先问答，再编辑 config.yml 调整高级参数，重新执行
+再次运行会以现有配置为默认值，可用于修改配置或升级版本。
 EOF
 }
 
@@ -39,8 +49,10 @@ ORIG_ARGS=("$@")
 while (( $# )); do
   case $1 in
     -c|--config) [[ $# -ge 2 ]] || die "--config 需要一个文件路径"; CONFIG_FILE=$2; shift 2 ;;
+    --init-config) INIT_CONFIG=true; shift ;;
     -y|--yes) ASSUME_YES=true; shift ;;
     --config-only) CONFIG_ONLY=true; shift ;;
+    --restore-from) [[ $# -ge 2 ]] || die "--restore-from 需要一个备份来源"; RESTORE_FROM=$2; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     --) shift; EXTRA_ANSIBLE_ARGS=("$@"); break ;;
     *) usage >&2; die "未知参数：$1" ;;
@@ -60,21 +72,56 @@ trap 'err "安装在第 ${LINENO} 行中断（退出码 $?）。修正问题后�
 cat <<EOF
 ${C_BOLD}
   Hindsight 一体机部署工具
-  Hindsight（AI 记忆系统）+ PostgreSQL/pgvector + 自动 HTTPS
+  Hindsight（AI 记忆系统）+ PostgreSQL（pgvector + AGE）+ nginx / 自动证书
 ${C_RESET}
 EOF
+
+cfg_init_defaults
+
+# ---- --init-config ---------------------------------------------------------
+if [[ $INIT_CONFIG == true ]]; then
+  [[ -f $CONFIG_FILE ]] && die "${CONFIG_FILE} 已存在。要重新生成请先移走它；要修改请直接编辑"
+  cfg_save "$CONFIG_FILE"
+  ok "已生成配置文件：${CONFIG_FILE}"
+  cat <<EOF
+  文件里列出了全部可配置参数，每项标有 [必填] / [按需] / [可选]。
+  至少需要填写：deploy_mode、llm_provider、llm_api_key；有域名时再填 domain_ui / domain_api / tls_mode。
+  编辑完成后执行：sudo ./install.sh -y
+EOF
+  exit 0
+fi
 
 detect_os
 preflight_system
 
+# ---- restore source --------------------------------------------------------
+RESTORE_PASSPHRASE=${HS_PASSPHRASE:-}
+if [[ -n $RESTORE_FROM && $RESTORE_FROM != s3://* ]]; then
+  [[ -r $RESTORE_FROM ]] || die "找不到备份文件：${RESTORE_FROM}"
+  RESTORE_FROM=$(readlink -f "$RESTORE_FROM")
+  if [[ $RESTORE_FROM == *.gpg && -z $RESTORE_PASSPHRASE ]]; then
+    ask_secret RESTORE_PASSPHRASE "备份文件已加密，请输入口令（输入不回显）"
+    [[ -n $RESTORE_PASSPHRASE ]] || die "口令不能为空"
+  fi
+  # A migration bundle carries the config of the machine it came from.
+  if [[ $RESTORE_FROM == *.tar.gpg && ! -f $CONFIG_FILE ]]; then
+    have gpg || die "解密迁移包需要 gpg，请先安装（apt install gnupg / dnf install gnupg2）"
+    info "从迁移包中取出原机器的配置作为默认值 ..."
+    ( umask 077
+      gpg --batch --quiet --pinentry-mode loopback --passphrase-fd 3 -d "$RESTORE_FROM" 3<<<"$RESTORE_PASSPHRASE" \
+        | tar -xO config.yml >"$CONFIG_FILE" ) \
+      || { rm -f "$CONFIG_FILE"; die "解密失败：口令错误或文件损坏"; }
+    ok "已取出配置：${CONFIG_FILE}（域名、IP、数据盘等与原机器不同的项请在接下来的问答中修改）"
+  fi
+fi
+
 # ---- configuration -------------------------------------------------------
-cfg_init_defaults
 if [[ -f $CONFIG_FILE ]]; then
   info "读取已有配置：${CONFIG_FILE}"
   cfg_load "$CONFIG_FILE"
   _CFG_EXISTING=1
 elif [[ $ASSUME_YES == true ]]; then
-  die "无人值守模式需要配置文件：请先 cp config.example.yml config.yml 并填写，或用 --config 指定"
+  die "无人值守模式需要配置文件：请先执行 sudo ./install.sh --init-config 并填写，或用 --config 指定"
 fi
 
 if [[ $ASSUME_YES == false ]]; then
@@ -94,10 +141,19 @@ fi
 if [[ -f $CONFIG_FILE ]]; then cp -pf "$CONFIG_FILE" "${CONFIG_FILE}.bak"; fi
 cfg_save "$CONFIG_FILE"
 ok "配置已保存：${CONFIG_FILE}（权限 600，含密钥，请妥善保管）"
+[[ $ASSUME_YES == false ]] && echo "  其余高级参数（软件源镜像、离线镜像包、K3s、端口等）可直接编辑该文件后重新执行。"
 
 if [[ $CONFIG_ONLY == true ]]; then
   info "已按 --config-only 生成配置，未执行部署。部署请运行：sudo ./install.sh -y"
   exit 0
+fi
+
+# The proxy must be in effect before anything is downloaded.
+if [[ -n $CFG_http_proxy ]]; then
+  export http_proxy=$CFG_http_proxy HTTP_PROXY=$CFG_http_proxy
+  export https_proxy=${CFG_https_proxy:-$CFG_http_proxy} HTTPS_PROXY=${CFG_https_proxy:-$CFG_http_proxy}
+  export no_proxy=$CFG_no_proxy NO_PROXY=$CFG_no_proxy
+  info "已启用出站代理：${CFG_http_proxy}"
 fi
 
 preflight_config
@@ -106,18 +162,21 @@ preflight_config
 title "安装 Ansible"
 ensure_ansible
 
-title "开始部署（首次需要下载约 5 GB 镜像，请耐心等待）"
+title "开始部署（首次需要下载数 GB 的镜像或软件包，请耐心等待）"
 export ANSIBLE_CONFIG="$ROOT_DIR/ansible/ansible.cfg"
+ANSIBLE_ARGS=(-e "@${CONFIG_FILE}" -e "config_file_path=${CONFIG_FILE}" -e "repo_dir=${ROOT_DIR}")
+if [[ -n $RESTORE_FROM ]]; then ANSIBLE_ARGS+=(-e "restore_from=${RESTORE_FROM}"); fi
+if [[ -n $RESTORE_PASSPHRASE ]]; then export HS_PASSPHRASE=$RESTORE_PASSPHRASE; fi
 cd "$ROOT_DIR/ansible"
-ansible-playbook site.yml -e "@${CONFIG_FILE}" "${EXTRA_ANSIBLE_ARGS[@]}"
+ansible-playbook site.yml "${ANSIBLE_ARGS[@]}" "${EXTRA_ANSIBLE_ARGS[@]}"
 
 # ---- result --------------------------------------------------------------
-URL=$(cfg_public_url)
+UI_URL=$(cfg_url ui); API_URL=$(cfg_url api)
 title "部署完成"
 cat <<EOF
-  管理界面     ${URL}/
-  API 地址     ${URL}/v1/...        健康检查：${URL}/health
-  MCP 地址     ${URL}/mcp/<bank_id>/
+  管理界面     ${UI_URL}/
+  API 地址     ${API_URL}/v1/...        健康检查：${API_URL}/health
+  MCP 地址     ${API_URL}/mcp/<bank_id>/
 EOF
 if [[ $CFG_auth_enabled == true ]]; then
   cat <<EOF
@@ -128,14 +187,13 @@ EOF
 else
   warn "鉴权未开启，请勿把该地址暴露到公网"
 fi
-[[ $CFG_tls_mode == selfsigned ]] && echo "  注意         自签证书不受浏览器信任；客户端需关闭证书校验或导入 ${CFG_install_dir}/data/caddy/caddy/pki/authorities/local/root.crt"
-[[ $CFG_tls_mode == letsencrypt ]] && echo "  注意         证书在首次访问前后自动签发，通常需要几十秒"
+[[ $CFG_tls_mode == selfsigned ]] && echo "  注意         自签证书不受浏览器信任；客户端可导入 /etc/nginx/hindsight-certs/fullchain.pem"
 cat <<EOF
 
-  常用命令（在 ${CFG_install_dir} 目录下执行）：
-    docker compose ps                 查看状态
-    docker compose logs -f hindsight  查看日志
-    docker compose restart            重启
-  修改配置 / 升级：重新执行 sudo ./install.sh
+  运维命令（任意目录）：
+    hsctl status            查看状态          hsctl logs       查看日志
+    hsctl backup            立即备份          hsctl list       列出备份
+    hsctl restore <来源>    从备份恢复        hsctl export     一键打包迁移（AES-256 加密）
+  修改配置 / 升级：编辑 ${CONFIG_FILE} 或重新执行 sudo ./install.sh
   卸载：sudo ./uninstall.sh
 EOF

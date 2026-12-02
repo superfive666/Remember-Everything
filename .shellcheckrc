@@ -1,3 +1,4 @@
-# CFG_* variables are assigned dynamically (printf -v) from the CFG_KEYS table.
-disable=SC2154
+# CFG_* variables are assigned and read dynamically (printf -v / ${!var})
+# from the keys in config.example.yml.
+disable=SC2154,SC2034
 external-sources=true

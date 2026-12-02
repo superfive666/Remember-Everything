@@ -1,0 +1,117 @@
+---
+# hindsight-api needs Python 3.11+. Ubuntu 22.04 and RHEL 8/9 ship an older
+# default interpreter but offer 3.11 as an extra package.
+- name: Choose the Python interpreter
+  ansible.builtin.set_fact:
+    native_python: >-
+      {{ 'python3.11' if (ansible_facts['os_family'] == 'RedHat'
+                          or ansible_facts['python']['version']['minor'] | int < 11)
+         else 'python3' }}
+    native_pg_service: "{{ native_pg_service | default('postgresql') }}"
+
+- name: Install Python
+  ansible.builtin.package:
+    name: "{{ [native_python] + ([native_python ~ '-venv'] if ansible_facts['os_family'] == 'Debian' else [native_python ~ '-pip']) }}"
+    state: present
+
+- name: Create the hindsight service account
+  ansible.builtin.user:
+    name: hindsight
+    system: true
+    shell: /usr/sbin/nologin
+    home: "{{ data_root }}/hindsight-home"
+    create_home: false
+
+- name: Create the Hindsight home directory (model cache)
+  ansible.builtin.file:
+    path: "{{ data_root }}/hindsight-home"
+    state: directory
+    owner: hindsight
+    group: hindsight
+    mode: "0750"
+
+- name: Install the Hindsight API into a virtual environment (large download)
+  ansible.builtin.pip:
+    name: "hindsight-api{{ '' if hindsight_version == 'latest' else '==' ~ hindsight_version }}"
+    state: "{{ 'latest' if hindsight_version == 'latest' else 'present' }}"
+    virtualenv: "{{ install_dir }}/venv"
+    virtualenv_command: "{{ native_python }} -m venv"
+    extra_args: "{{ ('--index-url ' ~ pip_index_url) if pip_index_url else omit }}"
+  notify: Restart hindsight
+
+- name: Download Node.js (runs the web UI)
+  ansible.builtin.get_url:
+    url: "{{ node_dist_url }}/v{{ node_version }}/node-v{{ node_version }}-linux-{{ arch_map[ansible_facts['architecture']].node }}.tar.gz"
+    dest: "{{ install_dir }}/node-v{{ node_version }}.tar.gz"
+    mode: "0644"
+
+- name: Unpack Node.js
+  ansible.builtin.unarchive:
+    src: "{{ install_dir }}/node-v{{ node_version }}.tar.gz"
+    dest: "{{ install_dir }}"
+    remote_src: true
+    creates: "{{ install_dir }}/node-v{{ node_version }}-linux-{{ arch_map[ansible_facts['architecture']].node }}/bin/node"
+
+- name: Link the active Node.js version
+  ansible.builtin.file:
+    src: "{{ install_dir }}/node-v{{ node_version }}-linux-{{ arch_map[ansible_facts['architecture']].node }}"
+    dest: "{{ install_dir }}/node"
+    state: link
+  notify: Restart hindsight
+
+- name: Install the Hindsight web UI
+  ansible.builtin.command:
+    cmd: >-
+      {{ install_dir }}/node/bin/npm install --global --no-fund --no-audit
+      --prefix {{ install_dir }}/ui
+      {{ ('--registry ' ~ npm_registry) if npm_registry else '' }}
+      @vectorize-io/hindsight-control-plane@{{ hindsight_version }}
+  environment:
+    PATH: "{{ install_dir }}/node/bin:{{ ansible_facts['env']['PATH'] }}"
+  register: native_npm
+  changed_when: native_npm.stdout is search('added|changed')
+  notify: Restart hindsight
+
+- name: Write the Hindsight environment file
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/templates/hindsight.env.j2"
+    dest: "{{ install_dir }}/hindsight.env"
+    mode: "0600"
+  vars:
+    env_db_host: 127.0.0.1
+  no_log: true
+  notify: Restart hindsight
+
+- name: Create extra.env for user-defined settings (never overwritten)
+  ansible.builtin.copy:
+    dest: "{{ install_dir }}/extra.env"
+    force: false
+    mode: "0600"
+    content: |
+      # Extra environment variables for Hindsight, one KEY=value per line.
+      # This file is never overwritten by the installer. After editing run:
+      #   systemctl restart hindsight-api hindsight-ui
+      # Reference: https://hindsight.ai/oss/developer/configuration
+
+- name: Install the systemd units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    mode: "0644"
+  loop:
+    - hindsight-api.service
+    - hindsight-ui.service
+  notify: Restart hindsight
+
+- name: Enable and start Hindsight
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: started
+    enabled: true
+    daemon_reload: true
+  loop:
+    - hindsight-api
+    - hindsight-ui
+
+- name: Apply Hindsight changes
+  ansible.builtin.meta: flush_handlers

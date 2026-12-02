@@ -1,0 +1,17 @@
+---
+- name: Check systemd is available
+  ansible.builtin.assert:
+    that: has_systemd | bool
+    fail_msg: "deploy_mode=native needs systemd to run PostgreSQL and Hindsight as services"
+    quiet: true
+
+- name: Install PostgreSQL
+  ansible.builtin.include_tasks: "postgres-{{ ansible_facts['os_family'] }}.yml"
+  when: db_internal | bool
+
+- name: Configure PostgreSQL
+  ansible.builtin.include_tasks: postgres-setup.yml
+  when: db_internal | bool
+
+- name: Install Hindsight
+  ansible.builtin.include_tasks: hindsight.yml

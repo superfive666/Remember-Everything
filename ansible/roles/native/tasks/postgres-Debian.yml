@@ -1,0 +1,75 @@
+---
+- name: Set PostgreSQL service facts
+  ansible.builtin.set_fact:
+    native_pg_service: postgresql
+    native_pg_data: "{{ data_root }}/postgres/{{ pg_version }}/main"
+
+- name: Install PostgreSQL repository prerequisites
+  ansible.builtin.apt:
+    name:
+      - ca-certificates
+      - postgresql-common
+    state: present
+    update_cache: true
+
+- name: Create the apt keyring directory
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Add the PostgreSQL (PGDG) apt signing key
+  ansible.builtin.get_url:
+    url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+    dest: /etc/apt/keyrings/pgdg.asc
+    mode: "0644"
+
+- name: Add the PostgreSQL (PGDG) apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/pgdg.list
+    mode: "0644"
+    content: >
+      deb [signed-by=/etc/apt/keyrings/pgdg.asc] {{ pgdg_apt_url }}
+      {{ ansible_facts['distribution_release'] }}-pgdg main
+
+# New clusters are created under the data directory (on the data disk when one
+# is configured). This must be in place before the server package is installed,
+# because installing it creates the cluster.
+- name: Create the cluster configuration directory
+  ansible.builtin.file:
+    path: /etc/postgresql-common/createcluster.d
+    state: directory
+    mode: "0755"
+
+- name: Point new PostgreSQL clusters at the data directory
+  ansible.builtin.copy:
+    dest: /etc/postgresql-common/createcluster.d/hindsight.conf
+    mode: "0644"
+    content: |
+      data_directory = '{{ data_root }}/postgres/%v/%c'
+
+- name: Create the PostgreSQL data parent directory
+  ansible.builtin.file:
+    path: "{{ data_root }}/postgres"
+    state: directory
+    mode: "0755"
+
+- name: Install PostgreSQL with pgvector
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ pg_version }}"
+      - "postgresql-{{ pg_version }}-pgvector"
+    state: present
+    update_cache: true
+
+- name: Install the Apache AGE graph extension
+  ansible.builtin.apt:
+    name: "postgresql-{{ pg_version }}-age"
+    state: present
+  register: native_age
+  failed_when: false
+
+- name: Warn when Apache AGE is not available
+  ansible.builtin.debug:
+    msg: "The package postgresql-{{ pg_version }}-age could not be installed, so the graph extension is unavailable: {{ native_age.msg | default('') }}"
+  when: native_age.failed | default(false) or (native_age.msg is defined and native_age.rc | default(0) != 0)

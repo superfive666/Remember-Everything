@@ -1,0 +1,19 @@
+[Unit]
+Description=Hindsight API
+After=network-online.target {{ native_pg_service }}.service
+Wants=network-online.target
+
+[Service]
+User=hindsight
+Group=hindsight
+WorkingDirectory={{ data_root }}/hindsight-home
+Environment=HOME={{ data_root }}/hindsight-home
+EnvironmentFile={{ install_dir }}/hindsight.env
+EnvironmentFile=-{{ install_dir }}/extra.env
+ExecStart={{ install_dir }}/venv/bin/hindsight-api --host 127.0.0.1 --port {{ app_api_port }}
+Restart=always
+RestartSec=5
+TimeoutStopSec=75
+
+[Install]
+WantedBy=multi-user.target

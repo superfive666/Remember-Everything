@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# hsctl — operate the Hindsight all-in-one deployment.
+# Managed by Ansible (Remember-Everything installer); regenerated on every install.sh run.
+set -euo pipefail
+
+MODE={{ deploy_mode | quote }}
+DIR={{ install_dir | quote }}
+DATA_ROOT={{ data_root | quote }}
+BACKUP_DIR={{ backup_dir | quote }}
+DB_INTERNAL={{ 'true' if db_internal | bool else 'false' }}
+API_PORT={{ app_api_port | int }}
+RETENTION_DAYS={{ backup_retention_days | int }}
+S3_ENABLED={{ 'true' if backup_s3_enabled | bool else 'false' }}
+S3_RETENTION_DAYS={{ backup_s3_retention_days | int }}
+HEALTH_TIMEOUT={{ health_timeout | int }}
+NS={{ k8s_namespace | quote }}
+export KUBECONFIG={{ kubeconfig | quote }}
+KUBECTL={{ ('k3s kubectl' if k8s_install_k3s | bool else 'kubectl') | quote }}
+
+die()  { echo "hsctl: $*" >&2; exit 1; }
+info() { echo "[*] $*" >&2; }
+
+usage() {
+  cat <<'EOF'
+用法: hsctl <命令>
+
+  status                      查看各服务状态
+  logs [服务]                 查看日志（Ctrl+C 退出）
+  backup [--no-upload]        立即备份数据库（按配置加密、上传 S3、清理过期备份）
+  list                        列出本地与 S3 上的备份
+  restore <来源> [--yes]      从备份恢复，覆盖当前全部数据。来源可以是：
+                                本地 .sql.gz / .sql.gz.gpg / 迁移包 .tar.gpg
+                                s3://<对象键>  或  s3://latest（最新一份）
+  export [-o 文件]            一键打包（数据库 + 配置），用一次性口令 AES-256 加密，用于迁移
+  ensure-extensions           确保数据库已启用 vector 与 age 扩展
+  wait-healthy                等待 API 健康检查通过
+
+口令可以交互输入，也可以通过环境变量 HS_PASSPHRASE 传入。
+在新机器上恢复迁移包：sudo ./install.sh --restore-from <迁移包>
+手工解密：gpg -d <文件> > 输出
+EOF
+}
+
+[[ $EUID -eq 0 ]] || die "请用 root 或 sudo 运行"
+
+CLEANUP_DIR=''
+trap '[[ -z $CLEANUP_DIR ]] || rm -rf "$CLEANUP_DIR"' EXIT
+
+# ---- deployment-mode primitives -------------------------------------------
+# db_sh SNIPPET : run a shell snippet where psql/pg_dump can reach the
+#                 database as a superuser; stdin and stdout pass through.
+#                 The snippet may use $POSTGRES_USER and $POSTGRES_DB.
+{% if deploy_mode == 'compose' %}
+compose() { docker compose --project-directory "$DIR" "$@"; }
+db_sh()     { compose exec -T db sh -c "$1"; }
+app_stop()  { compose stop hindsight >&2; }
+app_start() { compose start hindsight >&2; }
+api_addr()  { echo "127.0.0.1:${API_PORT}"; }
+cmd_status() { compose ps; }
+cmd_logs()   { compose logs -f --tail 200 "$@"; }
+{% elif deploy_mode == 'native' %}
+db_sh() {
+  ( set -a; . "$DIR/db.env"; set +a
+    cd /
+    PGHOST=127.0.0.1 PGPASSWORD=$POSTGRES_PASSWORD sh -c "$1" )
+}
+app_stop()  { systemctl stop hindsight-ui hindsight-api; }
+app_start() { systemctl start hindsight-api hindsight-ui; }
+api_addr()  { echo "127.0.0.1:${API_PORT}"; }
+cmd_status() { systemctl --no-pager status hindsight-api hindsight-ui 'postgresql*' nginx | grep -E '●|Active:' || true; }
+cmd_logs()   { journalctl -f -n 200 -u "${1:-hindsight-api}"; }
+{% else %}
+kc() { $KUBECTL -n "$NS" "$@"; }
+db_sh()     { kc exec -i "$(kc get pod -l app.kubernetes.io/component=postgresql -o name | head -n1)" -- sh -c "$1"; }
+app_stop()  { kc scale deployment -l app.kubernetes.io/component=api --replicas=0 >&2; }
+app_start() { kc scale deployment -l app.kubernetes.io/component=api --replicas=1 >&2; }
+api_addr()  { kc get svc -l app.kubernetes.io/component=api -o jsonpath='{.items[0].spec.clusterIP}:{.items[0].spec.ports[0].port}'; }
+cmd_status() { kc get pods,svc,pvc; }
+cmd_logs()   { kc logs -f --tail 200 -l "app.kubernetes.io/component=${1:-api}"; }
+{% endif %}
+
+need_db() { [[ $DB_INTERNAL == true ]] || die "当前使用外部数据库，备份与恢复请在数据库侧进行"; }
+
+# ---- helpers ---------------------------------------------------------------
+s3() { ( set -a; . "$DIR/s3.env"; set +a; "$DIR/bin/hs-s3" "$@" ); }
+
+# gpg with an isolated, throw-away home so no agent or keyring is involved.
+gpg_run() {
+  local home rc=0
+  home=$(mktemp -d)
+  GNUPGHOME=$home gpg --batch --yes --quiet --no-tty --pinentry-mode loopback "$@" || rc=$?
+  rm -rf "$home"
+  return $rc
+}
+# encrypt PASSPHRASE < plaintext > ciphertext   (AES-256, passphrase-derived key)
+encrypt() { gpg_run --symmetric --cipher-algo AES256 --s2k-digest-algo SHA512 --s2k-count 65011712 --passphrase-fd 3 3<<<"$1"; }
+decrypt() { gpg_run --decrypt --passphrase-fd 3 3<<<"$1"; }
+
+# ask_passphrase VAR confirm|once
+ask_passphrase() {
+  local __p __q
+  if [[ -n ${HS_PASSPHRASE:-} ]]; then printf -v "$1" '%s' "$HS_PASSPHRASE"; return; fi
+  [[ -t 0 ]] || die "需要口令：请设置环境变量 HS_PASSPHRASE，或在终端中交互运行"
+  read -r -s -p "请输入口令: " __p; echo >&2
+  if [[ $2 == confirm ]]; then
+    [[ $__p =~ ^.{8,}$ ]] || die "口令至少 8 位"
+    read -r -s -p "请再次输入口令: " __q; echo >&2
+    [[ $__p == "$__q" ]] || die "两次输入不一致"
+  fi
+  [[ -n $__p ]] || die "口令不能为空"
+  printf -v "$1" '%s' "$__p"
+}
+
+db_dump() { db_sh 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges'; }
+
+cmd_ensure_extensions() {
+  need_db
+  db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS vector"' >/dev/null
+  if db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS age"' >/dev/null 2>&1; then
+    echo "extensions: vector, age"
+  else
+    echo "extensions: vector (AGE 图扩展在当前数据库镜像/软件包中不可用)"
+  fi
+}
+
+cmd_wait_healthy() {
+  local deadline=$(( SECONDS + HEALTH_TIMEOUT )) code addr
+  while (( SECONDS < deadline )); do
+    addr=$(api_addr 2>/dev/null || true)
+    if [[ -n $addr ]]; then
+      code=$(curl -s -o /dev/null -m 10 --noproxy '*' -w '%{http_code}' "http://${addr}/health" || true)
+      case $code in 200|401|403) echo "healthy"; return 0 ;; esac
+    fi
+    sleep 5
+  done
+  die "API 在 ${HEALTH_TIMEOUT} 秒内没有通过健康检查，请用 hsctl logs 查看原因"
+}
+
+cmd_backup() {
+  need_db
+  local upload=true pass='' ts out
+  [[ ${1:-} == --no-upload ]] && upload=false
+  mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+  [[ -s $DIR/backup.pass ]] && pass=$(<"$DIR/backup.pass")
+  ts=$(date +%Y%m%d-%H%M%S)
+  out="$BACKUP_DIR/hindsight-${ts}.sql.gz"
+  ( umask 077
+    if [[ -n $pass ]]; then
+      out+=".gpg"
+      db_dump | gzip | encrypt "$pass" >"${out}.tmp"
+    else
+      db_dump | gzip >"${out}.tmp"
+    fi
+    mv "${out}.tmp" "$out" )
+  [[ -n $pass ]] && out+=".gpg"
+  echo "backup written: ${out} ($(du -h "$out" | cut -f1))"
+
+  if [[ $S3_ENABLED == true && $upload == true ]]; then
+    s3 put "$out" "$(basename "$out")"
+    echo "uploaded to S3: $(basename "$out")"
+    (( S3_RETENTION_DAYS > 0 )) && s3 prune "$S3_RETENTION_DAYS"
+  fi
+  find "$BACKUP_DIR" -maxdepth 1 -name 'hindsight-*.tmp' -mmin +120 -delete
+  find "$BACKUP_DIR" -maxdepth 1 -name 'hindsight-*.sql.gz*' -mtime +"$RETENTION_DAYS" -delete
+}
+
+cmd_list() {
+  echo "== 本地 (${BACKUP_DIR}) =="
+  ls -lh --time-style=long-iso "$BACKUP_DIR" 2>/dev/null | awk 'NR>1 {print $6, $7, $5, $8}' || true
+  if [[ $S3_ENABLED == true ]]; then
+    echo "== S3 =="
+    s3 ls
+  fi
+}
+
+cmd_export() {
+  need_db
+  local out='' pass tmp
+  while (( $# )); do
+    case $1 in
+      -o|--output) out=${2:-}; shift 2 ;;
+      *) die "未知参数：$1" ;;
+    esac
+  done
+  [[ -n $out ]] || out="$PWD/hindsight-export-$(date +%Y%m%d-%H%M%S).tar.gpg"
+  [[ $out == *.tar.gpg ]] || out+=".tar.gpg"
+  ask_passphrase pass confirm
+  tmp=$(mktemp -d "$BACKUP_DIR/.export.XXXXXX")
+  CLEANUP_DIR=$tmp
+  info "正在导出数据库 ..."
+  db_dump | gzip >"$tmp/db.sql.gz"
+  cp "$DIR/installer-config.yml" "$tmp/config.yml"
+  [[ -f $DIR/extra.env ]] && cp "$DIR/extra.env" "$tmp/extra.env"
+  cat >"$tmp/MANIFEST" <<EOF
+format: hindsight-export-1
+created: $(date -u +%Y-%m-%dT%H:%M:%SZ)
+host: $(hostname)
+deploy_mode: ${MODE}
+EOF
+  info "正在加密打包（AES-256）..."
+  local members=(MANIFEST config.yml db.sql.gz)
+  [[ -f $tmp/extra.env ]] && members+=(extra.env)
+  ( umask 077; tar -C "$tmp" -cf - "${members[@]}" | encrypt "$pass" >"${out}.tmp" )
+  mv "${out}.tmp" "$out"
+  echo "迁移包已生成: ${out} ($(du -h "$out" | cut -f1))"
+  echo "sha256: $(sha256sum "$out" | cut -d' ' -f1)"
+  echo "在新机器上: sudo ./install.sh --restore-from $(basename "$out")    （需要同一口令）"
+}
+
+cmd_restore() {
+  need_db
+  local src='' yes=false pass='' tmp file
+  while (( $# )); do
+    case $1 in
+      --yes|-y) yes=true; shift ;;
+      *) src=$1; shift ;;
+    esac
+  done
+  [[ -n $src ]] || die "请指定备份来源（hsctl list 可查看）"
+  tmp=$(mktemp -d "$BACKUP_DIR/.restore.XXXXXX")
+  CLEANUP_DIR=$tmp
+
+  if [[ $src == s3://* ]]; then
+    [[ $S3_ENABLED == true ]] || die "未配置 S3（backup_s3_enabled）"
+    local key=${src#s3://}
+    [[ $key == latest ]] && key=$(s3 latest)
+    info "正在从 S3 下载 ${key} ..."
+    file="$tmp/$(basename "$key")"
+    s3 get "$key" "$file"
+  else
+    [[ -r $src ]] || die "找不到备份文件：${src}"
+    file=$(readlink -f "$src")
+  fi
+
+  case $file in
+    *.tar.gpg)
+      ask_passphrase pass once
+      info "正在解密迁移包 ..."
+      decrypt "$pass" <"$file" | tar -C "$tmp" -xf - db.sql.gz || die "解密失败：口令错误或文件损坏"
+      file="$tmp/db.sql.gz" ;;
+    *.sql.gz.gpg)
+      ask_passphrase pass once
+      info "正在解密备份 ..."
+      decrypt "$pass" <"$file" >"$tmp/db.sql.gz" || die "解密失败：口令错误或文件损坏"
+      file="$tmp/db.sql.gz" ;;
+    *.sql.gz) ;;
+    *) die "无法识别的备份格式：${file}（支持 .sql.gz / .sql.gz.gpg / .tar.gpg）" ;;
+  esac
+  gzip -t "$file" || die "备份文件损坏：${file}"
+
+  if [[ $yes == false ]]; then
+    [[ -t 0 ]] || die "非交互运行请加 --yes"
+    read -r -p "这会用备份覆盖当前全部 Hindsight 数据。输入 restore 继续: " answer
+    [[ $answer == restore ]] || die "已取消"
+  fi
+
+  info "停止应用 ..."
+  app_stop
+  info "重建数据库并导入 ..."
+  db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d postgres -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE)" -c "CREATE DATABASE \"$POSTGRES_DB\" OWNER \"$POSTGRES_USER\""'
+  gunzip -c "$file" | db_sh 'psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB"' >/dev/null
+  cmd_ensure_extensions >/dev/null || true
+  info "启动应用 ..."
+  app_start
+  cmd_wait_healthy >/dev/null
+  echo "restore finished"
+}
+
+cmd=${1:-}; shift || true
+case $cmd in
+  status)            cmd_status ;;
+  logs)              cmd_logs "$@" ;;
+  backup)            cmd_backup "$@" ;;
+  list)              cmd_list ;;
+  restore)           cmd_restore "$@" ;;
+  export)            cmd_export "$@" ;;
+  ensure-extensions) cmd_ensure_extensions ;;
+  wait-healthy)      cmd_wait_healthy ;;
+  ''|-h|--help|help) usage ;;
+  *) usage >&2; die "未知命令：${cmd}" ;;
+esac

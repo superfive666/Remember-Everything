@@ -1,0 +1,70 @@
+# Managed by Ansible (Remember-Everything installer). Values are JSON-quoted,
+# which is valid YAML.
+{% if hindsight_version != 'latest' %}
+version: {{ hindsight_version | string | to_json }}
+{% endif %}
+
+api:
+{% if k8s_api_image %}
+  image:
+    repository: {{ k8s_api_image | to_json }}
+{% endif %}
+  env:
+    HINDSIGHT_API_LLM_PROVIDER: {{ llm_provider | to_json }}
+{% if llm_model %}
+    HINDSIGHT_API_LLM_MODEL: {{ llm_model | to_json }}
+{% endif %}
+{% if llm_base_url %}
+    HINDSIGHT_API_LLM_BASE_URL: {{ llm_base_url | to_json }}
+{% endif %}
+{% if auth_enabled | bool %}
+    HINDSIGHT_API_TENANT_EXTENSION: "hindsight_api.extensions.builtin.tenant:ApiKeyTenantExtension"
+{% endif %}
+{% if hf_endpoint %}
+    HF_ENDPOINT: {{ hf_endpoint | to_json }}
+{% endif %}
+{% for k, v in proxy_env.items() %}
+    {{ k }}: {{ v | to_json }}
+{% endfor %}
+  secrets:
+{% if llm_api_key %}
+    HINDSIGHT_API_LLM_API_KEY: {{ llm_api_key | to_json }}
+{% endif %}
+{% if auth_enabled | bool %}
+    HINDSIGHT_API_TENANT_API_KEY: {{ api_key | to_json }}
+{% endif %}
+{% if not db_internal | bool %}
+    HINDSIGHT_API_DATABASE_URL: {{ db_external_url | to_json }}
+{% endif %}
+    HINDSIGHT_INSTALLER_MANAGED: "true"
+
+controlPlane:
+{% if k8s_ui_image %}
+  image:
+    repository: {{ k8s_ui_image | to_json }}
+{% endif %}
+  secrets:
+{% if auth_enabled | bool %}
+    HINDSIGHT_CP_DATAPLANE_API_KEY: {{ api_key | to_json }}
+    HINDSIGHT_CP_ACCESS_KEY: {{ ui_access_key | to_json }}
+{% endif %}
+    HINDSIGHT_CP_INSTALLER_MANAGED: "true"
+
+postgresql:
+  enabled: {{ 'true' if db_internal | bool else 'false' }}
+{% if db_internal | bool %}
+  image:
+    repository: {{ k8s_postgres_image.rsplit(':', 1)[0] | to_json }}
+    tag: {{ k8s_postgres_image.rsplit(':', 1)[1] | to_json }}
+  auth:
+    username: {{ db_user | to_json }}
+    password: {{ db_password | to_json }}
+    database: {{ db_name | to_json }}
+  persistence:
+    enabled: true
+    size: {{ k8s_pg_storage_size | to_json }}
+{% endif %}
+
+# nginx on the host terminates TLS and proxies to the ClusterIP services.
+ingress:
+  enabled: false
